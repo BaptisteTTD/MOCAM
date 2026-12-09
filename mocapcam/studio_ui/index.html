@@ -505,7 +505,7 @@ function setLang(l) { try { localStorage.setItem('mocam-lang', l); } catch (e) {
 <script>
 let ws, S = null, serverDelta = 0, takeTyped = false, selTake = null, logText = '';
 const autoAnimated = new Set();   // prises où le personnage par défaut a été lancé automatiquement
-const UI_VERSION = '1.16.0';   // doit correspondre à STUDIO_VERSION (studio_server.py)
+const UI_VERSION = '1.16.1';   // doit correspondre à STUDIO_VERSION (studio_server.py)
 function newerVersion(a, b) {
   const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
   for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
@@ -870,7 +870,7 @@ function renderTakeDetail(force) {
     <div class="grid2">
       <div class="panel">
         ${t.videos.length ? `<div class="row" style="align-items:center;justify-content:space-between"><span class="seg" id="viewSeg"><button data-mode="videos" aria-pressed="${vmode === 'videos'}" onclick="setTakeView('${esc(t.name)}','videos')">Vidéos des caméras</button><button data-mode="3d" aria-pressed="${vmode === '3d'}" onclick="setTakeView('${esc(t.name)}','3d')">Aperçu 3D</button></span>${t.videos.length > 1 ? `<button class="btn small" onclick="playAllVideos()" ${vmode === 'videos' ? '' : 'hidden'} id="vidAll">Lire toutes les vidéos</button>` : ''}</div>` : ''}
-        <div class="vids" id="vidBox" data-take="${esc(t.name)}" ${vmode === 'videos' ? '' : 'hidden'}>${t.videos.map(v => `<figure><video controls playsinline preload="none" data-src="/take/${encodeURIComponent(t.name)}/video/${encodeURIComponent(v)}"></video><figcaption>${esc(v)}</figcaption></figure>`).join('')}</div>
+        <div class="vids" id="vidBox" data-take="${esc(t.name)}" data-vids="${esc(t.videos.join('|'))}" ${vmode === 'videos' ? '' : 'hidden'}>${t.videos.map(v => `<figure><video controls playsinline preload="none" data-src="/take/${encodeURIComponent(t.name)}/video/${encodeURIComponent(v)}"></video><figcaption>${esc(v)}</figcaption></figure>`).join('')}</div>
         <div class="viewer" id="viewerBox" style="${vmode === 'videos' ? 'display:none' : ''}" data-take="${esc(t.name)}" data-src="${esc(viewerSel.id)}"><div class="empty" id="viewerEmpty">${!t.preview ? 'L\'aperçu 3D apparaît une fois la prise traitée.' : sources.length ? 'Chargement de l\'aperçu…' : defMissing && (busy || S.blender) ? `${esc(defChar.name)} en préparation…` : 'Aucun personnage animé sur cette prise : choisissez-en un dans Animer un personnage.'}</div></div>
         <div class="player" id="playerBar" ${t.preview && sources.length ? '' : 'data-nosrc="1"'} style="${t.preview && sources.length && vmode !== 'videos' ? '' : 'display:none'}">
           <button class="btn small" id="vPlay">Pause</button>
@@ -925,7 +925,7 @@ function renderTakeDetail(force) {
   }
   // les vidéos en cours de lecture sont gardées telles quelles
   const nv = $('vidBox');
-  if (oldVids && nv && oldVids.dataset.take === nv.dataset.take && oldVids.dataset.loaded) { oldVids.hidden = nv.hidden; nv.replaceWith(oldVids); }
+  if (oldVids && nv && oldVids.dataset.take === nv.dataset.take && oldVids.dataset.vids === nv.dataset.vids && oldVids.dataset.loaded) { oldVids.hidden = nv.hidden; nv.replaceWith(oldVids); }
   else if (nv && !nv.hidden) loadTakeVideos(nv);
   window.mcViewer.show(t.preview && viewerSel.id ? viewerSel : null);
 }
