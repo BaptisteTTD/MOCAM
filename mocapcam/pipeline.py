@@ -327,6 +327,10 @@ def compute_delays(norm_videos, manual=None, take_meta=None, log=print):
     manual = manual or {}
     audio = {n: video.read_audio(norm_videos[n]) for n in names}
 
+    # 0) mode autonome : téléphones sans PC, bip joué par un des téléphones (ou clap)
+    if take_meta and take_meta.get("standalone") and not manual and len(names) > 1:
+        return _standalone_delays(names, audio, take_meta, log)
+
     # 1) prise lancée par MOCAM Studio : bips joués par le PC (départ, et arrêt)
     chirps = (take_meta or {}).get("chirps_at_pc") or (
         [take_meta["chirp_at_pc"]] if take_meta and take_meta.get("chirp_at_pc") else [])
@@ -374,6 +378,55 @@ def compute_delays(norm_videos, manual=None, take_meta=None, log=print):
             log("  ATTENTION : synchro audio peu fiable. Faites un clap net au début, "
                 "ou indiquez le décalage avec --decalage.")
     return delays
+
+
+def _standalone_delays(names, audio, take_meta, log):
+    """Prise filmée en mode autonome : les bips de synchro sont joués par un téléphone, à des
+    instants inconnus du PC. Ils sont cherchés dans chaque piste et superposés ; les horloges
+    des téléphones (heure de départ de chaque vidéo) servent de guide, puis de secours."""
+    cams = take_meta.get("cameras", {})
+    st = {n: (cams.get(n) or {}).get("started_at_ms") for n in names}
+    clocks = all(isinstance(v, (int, float)) for v in st.values())
+    peaks = {}
+    for n in names:
+        peaks[n] = sync.find_chirps(audio[n], max_n=8)
+        desc = ", ".join(f"{t:.3f} s" for t, _ in peaks[n]) or "aucun"
+        log(f"  {n} : bip(s) trouvé(s) à {desc}")
+    ref = max(names, key=lambda n: (len(peaks[n]), -names.index(n)))
+    # horloges : un son à t dans ref est à t - (départ de n - départ de ref) dans n
+    prior = {n: -(st[n] - st[ref]) / 1000.0 for n in names} if clocks else {}
+    rel, ok = {ref: 0.0}, bool(peaks[ref])
+    for n in names:
+        if n == ref:
+            continue
+        r = None
+        if peaks[ref] and peaks[n]:
+            if clocks:
+                r = sync.align_chirp_sets(peaks[ref], peaks[n], prior[n], window=3.0)
+            if r is None:
+                r = sync.align_chirp_sets(peaks[ref], peaks[n])
+        if r is not None:
+            d, k, drift = r
+            extra = f", dérive {drift * 1000:+.1f} ms" if drift is not None else ""
+            log(f"  {n} : décalage {d * 1000:+.1f} ms par rapport à {ref} ({k} bip(s){extra})")
+            if drift is not None and abs(drift) > 0.02:
+                log("  ATTENTION : forte dérive entre les bips, vérifiez les cadences.")
+        else:
+            ok = False
+            d, conf = sync.audio_delay(audio[ref], audio[n])
+            if conf >= 1.5 or not clocks:
+                log(f"  {n} : pas de bip commun, synchro par le clap : décalage {d * 1000:+.1f} ms"
+                    f" (confiance {conf:.1f})")
+                if conf < 1.5:
+                    log("  ATTENTION : synchro audio peu fiable. Jouez le bip de synchro (bouton Bip)"
+                        " pendant que tous les téléphones filment, ou faites un clap net.")
+            else:
+                d = prior[n]
+                log(f"  {n} : ni bip ni clap net, synchro par les horloges des téléphones : "
+                    f"{d * 1000:+.1f} ms (approximatif)")
+        rel[n] = d
+    take_meta["_chirp_ok"] = ok
+    return [rel[n] - rel[names[0]] for n in names]
 
 
 def _jsonable(o):
@@ -731,7 +784,8 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
     T = int(poses[0]["kp"].shape[0] / cam_fps[names[0]] * fps)
     if not manual_delays and cfg.get("sync_by_motion", True):
         # le bip date le son ; l'image d'un téléphone peut être décalée de son propre son
-        wide = not ((meta or {}).get("chirps_at_pc") or (meta or {}).get("chirp_at_pc"))
+        wide = not ((meta or {}).get("chirps_at_pc") or (meta or {}).get("chirp_at_pc")
+                    or (meta or {}).get("_chirp_ok"))
         delays = syncbody.refine(cams, poses, names, [cam_fps[n] for n in names], fps, delays, T, vol,
                                  cfg["reconstruction"], log, search_s=1.0 if wide else 0.35)
     delays_body = list(delays)

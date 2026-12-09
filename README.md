@@ -30,6 +30,7 @@ Ce que vous obtenez pour chaque prise :
 3. [Préparer la pièce](#3-préparer-la-pièce)
 4. [Tutoriel : MOCAM Studio pas à pas](#4-tutoriel--mocam-studio-pas-à-pas)
 5. [Capture du visage](#5-capture-du-visage)
+   · [Filmer sans PC : le mode autonome](#filmer-sans-pc--le-mode-autonome)
 6. [Utiliser l'animation](#6-utiliser-lanimation)
 7. [Dépannage](#7-dépannage)
 
@@ -259,6 +260,25 @@ ajoutée.
 * **Réseau** : les adresses du PC, le bouton pare-feu, et **Nouveau QR code** : les téléphones
   déjà connectés le restent, les autres devront scanner le nouveau code.
 * **Dossiers** : ouvrir le dossier des prises et celui des personnages.
+
+### Filmer sans PC : le mode autonome
+
+Pas de PC sur le lieu du tournage ? Les téléphones peuvent filmer seuls et garder leurs vidéos.
+
+1. Sur l'écran de connexion de l'app, touchez **Mode autonome (sans PC)** sur chaque téléphone
+   (donnez d'abord à chacun un nom différent : iphone, poco…).
+2. Placez les caméras et les boules comme d'habitude. **Bloquer l'expo** fige l'exposition et la mise au point.
+3. Lancez **REC** sur chaque téléphone, puis touchez **Bip** sur **un seul** téléphone : tous
+   enregistrent ce son, c'est lui qui les synchronise. Jouez la scène, rejouez **Bip** juste avant la fin
+   (synchro vérifiée deux fois), puis **Stop** partout. Pas de bip ? Un clap net au début marche aussi.
+4. De retour au PC, connectez chaque téléphone à MOCAM Studio (QR code), touchez **Vidéos autonomes**
+   puis **Tout envoyer**. Le Studio range ensemble les vidéos filmées en même temps : une prise par scène,
+   dans l'onglet **Prises**, prête à traiter.
+
+Les vidéos restent sur le téléphone jusqu'à ce que vous les supprimiez (bouton **Vidéos**). Autre
+chemin : **Partager** chaque vidéo vers le PC (sur iPhone, elles sont aussi dans l'app Fichiers,
+dossier MOCAM), puis dans le Studio **Prises › Importer des vidéos…** en sélectionnant les vidéos
+et leurs fichiers `.json`.
 
 ---
 

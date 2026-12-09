@@ -36,7 +36,7 @@ from .paths import FROZEN, ROOT, say, self_command
 
 UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "studio_ui")
 # version du serveur : l'interface (index.html) vérifie qu'elle parle au serveur de la même version
-STUDIO_VERSION = "1.15.0"
+STUDIO_VERSION = "1.16.0"
 
 # horloge du PC en ms (monotone, calée sur l'heure système au démarrage)
 _EPOCH = time.time() * 1000 - time.monotonic() * 1000
@@ -65,6 +65,29 @@ def make_preview_video(src, out):
     if os.path.exists(tmp):
         os.remove(tmp)
     return False
+
+
+def probe_video(path):
+    """Durée et date de création (métadonnées du MP4/MOV) d'une vidéo importée."""
+    from .video import ffmpeg_exe
+    out = {}
+    try:
+        r = subprocess.run([ffmpeg_exe(), "-hide_banner", "-i", path], capture_output=True, timeout=30,
+                           creationflags=CREATE_NO_WINDOW)
+        txt = r.stderr.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return out
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", txt)
+    if m:
+        out["duration_s"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    m = re.search(r"creation_time\s*:\s*(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z?", txt)
+    if m:
+        import calendar
+        base = m.group(1).split(".")[0]
+        frac = float("0." + m.group(1).split(".")[1]) if "." in m.group(1) else 0.0
+        out["created_ms"] = (calendar.timegm(time.strptime(base, "%Y-%m-%dT%H:%M:%S")) + frac) * 1000
+        out["at_end"] = False
+    return out
 
 
 def safe_name(s, default="x"):
@@ -942,6 +965,174 @@ class Studio:
         self.changed()
         return web.Response(text="ok")
 
+    # ------------------------------------------------------------------ mode autonome (sans PC)
+    # Les téléphones filment seuls et gardent leurs vidéos ; elles arrivent ensuite ici, envoyées
+    # par l'app une fois connectée, ou importées depuis des fichiers. Les vidéos dont les
+    # enregistrements se recouvrent (horloges des téléphones) forment une même prise.
+    STANDALONE_SLACK_MS = 2000
+
+    def _standalone_takes(self):
+        out = []
+        for d in os.listdir(self.captures_dir):
+            mp = os.path.join(self.captures_dir, d, "take.json")
+            if d.startswith("_") or not os.path.exists(mp):
+                continue
+            try:
+                with open(mp, encoding="utf-8") as f:
+                    meta = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if meta.get("standalone"):
+                out.append((d, meta))
+        return out
+
+    def find_standalone_take(self, device, clip, started_at, duration_s):
+        """Prise autonome où ranger cette vidéo : celle qui la contient déjà (renvoi), sinon celle
+        dont un enregistrement recouvre le sien, sans vidéo du même téléphone."""
+        takes = self._standalone_takes()
+        for name, meta in takes:
+            for cam, c in meta.get("cameras", {}).items():
+                if clip and c.get("clip") == clip and c.get("device") == device:
+                    return name, cam
+        if not started_at:
+            return None, None
+        end = started_at + (duration_s or 0) * 1000
+        slack = self.STANDALONE_SLACK_MS
+        best, best_ov = None, 0
+        for name, meta in takes:
+            cams = meta.get("cameras", {}).values()
+            if any(device and c.get("device") == device for c in cams):
+                continue
+            for c in cams:
+                s0 = c.get("started_at_ms")
+                if not isinstance(s0, (int, float)):
+                    continue
+                e0 = s0 + (c.get("duration_s") or 0) * 1000
+                ov = min(end, e0) - max(started_at, s0)
+                if ov > -slack and ov + slack > best_ov:
+                    best, best_ov = name, ov + slack
+        return best, None
+
+    async def add_standalone_clip(self, tmp, ext, cam, info, take=None):
+        """Range une vidéo du mode autonome (déjà écrite dans tmp) dans sa prise ; renvoie (prise, caméra)."""
+        lock = self.__dict__.setdefault("_import_lock", asyncio.Lock())
+        async with lock:
+            device, clip = info.get("device") or cam, info.get("clip")
+            started = info.get("started_at_ms")
+            existing_cam = None
+            if not take:
+                take, existing_cam = self.find_standalone_take(device, clip, started, info.get("duration_s"))
+            created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started / 1000)) if started \
+                else time.strftime("%Y-%m-%d %H:%M:%S")
+            if not take:
+                take = self.next_take_name()
+            d = os.path.join(self.captures_dir, take)
+            os.makedirs(d, exist_ok=True)
+            mp = os.path.join(d, "take.json")
+            meta = {}
+            if os.path.exists(mp):
+                try:
+                    with open(mp, encoding="utf-8") as f:
+                        meta = json.load(f)
+                except (OSError, ValueError):
+                    meta = {}
+            if not meta:
+                meta = dict(take=take, created=created, standalone=True, sync="bip du téléphone",
+                            chirp=sync.CHIRP, actor_height_cm=self.cfg().get("actor_height_cm"),
+                            export_fps=int(self.cfg().get("output_fps") or 30), cameras={})
+            meta["standalone"] = True
+            cams = meta.setdefault("cameras", {})
+            if existing_cam:
+                cam = existing_cam
+            else:
+                base, n = cam, 2
+                taken = set(cams) | {os.path.splitext(f)[0].lower() for f in os.listdir(d)
+                                     if f.lower().endswith((".mp4", ".mov"))}
+                while cam in taken:
+                    cam, n = f"{base}_{n}", n + 1
+            for f in os.listdir(d):         # ancienne vidéo de cette caméra (autre extension)
+                if os.path.splitext(f)[0].lower() == cam and f.lower().endswith((".mp4", ".mov")):
+                    os.remove(os.path.join(d, f))
+            path = os.path.join(d, f"{cam}.{ext}")
+            shutil.move(tmp, path)
+            entry = dict(cams.get(cam) or {}) if existing_cam else {}
+            entry.update({k: v for k, v in info.items() if v is not None})
+            entry.update(file=os.path.basename(path), device=device)
+            cams[cam] = entry
+            starts = [c["started_at_ms"] for c in cams.values() if isinstance(c.get("started_at_ms"), (int, float))]
+            if starts:
+                meta["created"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(min(starts) / 1000))
+            durs = [c.get("duration_s") for c in cams.values() if c.get("duration_s")]
+            if durs:
+                meta["duration_s"] = round(max(durs), 1)
+            with open(mp, "w", encoding="utf-8") as fh:
+                json.dump(meta, fh, indent=2, ensure_ascii=False)
+        self.changed()
+        return take, cam
+
+    async def handle_import_clip(self, request):
+        """POST /import/clip : vidéo filmée en mode autonome. Paramètres : cam, ext ou filename,
+        et si connus device, clip, started_at (ms, horloge du téléphone), duration, meta (JSON
+        de l'app), take (forcer la prise). Le corps de la requête est la vidéo."""
+        q = request.rel_url.query
+        if q.get("token") and q.get("token") != self.token:
+            return web.json_response(dict(ok=False, message="token"), status=403)
+        fname = os.path.basename(q.get("filename") or "")
+        ext = (q.get("ext") or os.path.splitext(fname)[1][1:] or "mp4").lower()
+        if ext not in ("mp4", "mov"):
+            return web.json_response(dict(ok=False, message="vidéo attendue : MP4 ou MOV"))
+        extra = {}
+        if q.get("meta"):
+            try:
+                extra = json.loads(q["meta"])
+                extra = extra if isinstance(extra, dict) else {}
+            except ValueError:
+                extra = {}
+        stem = os.path.splitext(fname)[0]
+        m = re.match(r"(.+?)_(\d{8})-(\d{6})(?:_\d+)?$", stem)  # nom donné par l'app : <caméra>_AAAAMMJJ-HHMMSS
+        cam = safe_name(q.get("cam") or extra.get("cam") or (m.group(1) if m else stem), "camera").lower()
+        tmp_dir = os.path.join(self.captures_dir, "_import")
+        os.makedirs(tmp_dir, exist_ok=True)
+        tmp = os.path.join(tmp_dir, secrets.token_hex(6) + "." + ext)
+        try:
+            with open(tmp, "wb") as f:
+                async for chunk in request.content.iter_chunked(1 << 20):
+                    f.write(chunk)
+
+            def num(v):
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    return None
+            started = num(q.get("started_at")) or num(extra.get("started_at_ms"))
+            duration = num(q.get("duration")) or num(extra.get("duration_s"))
+            if not started or not duration:
+                probe = await asyncio.get_running_loop().run_in_executor(None, probe_video, tmp)
+                duration = duration or probe.get("duration_s")
+                if not started and probe.get("created_ms") and duration:
+                    # heure d'écriture du fichier : celle de la fin de l'enregistrement sur la plupart des téléphones
+                    started = probe["created_ms"] - (duration * 1000 if probe.get("at_end") else 0)
+            if not started and m:
+                started = time.mktime(time.strptime(m.group(2) + m.group(3), "%Y%m%d%H%M%S")) * 1000
+            info = dict(extra)
+            info.pop("cam", None)
+            info.update(device=q.get("device") or extra.get("device"), clip=q.get("clip") or extra.get("clip") or stem or None,
+                        started_at_ms=int(started) if started else None,
+                        duration_s=round(duration, 2) if duration else None, source=fname or None)
+            forced = safe_name(q["take"]) if q.get("take") else None
+            batches = self.__dict__.setdefault("_import_batches", {})
+            batch = q.get("batch")
+            if not forced and not started and batch in batches:
+                forced = batches[batch]       # vidéo sans heure : avec les autres vidéos du même import
+            take, cam = await self.add_standalone_clip(tmp, ext, cam, info, take=forced)
+            if batch:
+                batches[batch] = take
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        await self.toast(f"Vidéo de {cam} rangée dans {take}")
+        return web.json_response(dict(ok=True, take=take, cam=cam))
+
     # ------------------------------------------------------------------ traitements (file d'attente)
     JOB_LABEL = {"traiter": "Traitement", "taille": "Mise à la taille", "animer": "Animation du personnage",
                  "cadence": "Export"}
@@ -1506,6 +1697,7 @@ class Studio:
         app.router.add_get("/ws/ui", self.handle_ui)
         app.router.add_get("/ws/phone", self.handle_phone)
         app.router.add_post("/upload", self.handle_upload)
+        app.router.add_post("/import/clip", self.handle_import_clip)
         app.router.add_get("/preview/{cam}", self.handle_preview)
         app.router.add_get("/check/{cam}", self.handle_check)
         app.router.add_get("/qr.svg", self.handle_qr)

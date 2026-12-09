@@ -6,6 +6,7 @@ import {
   Linking,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -17,6 +18,7 @@ import * as ScreenOrientation from 'expo-screen-orientation'
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { createSynchronizable, scheduleOnRN } from 'react-native-worklets'
 import * as Battery from 'expo-battery'
+import * as Sharing from 'expo-sharing'
 import { File, Paths, UploadType } from 'expo-file-system'
 import {
   Camera,
@@ -44,8 +46,21 @@ import { decodeQr } from './src/qr'
 import { num, t, tStudio } from './src/i18n'
 import type { Image } from 'react-native-nitro-image'
 import {
+  clipId,
+  deleteClip,
+  listClips,
+  playBeep,
+  prepareBeep,
+  releaseBeep,
+  saveClip,
+  writeMeta,
+  type ClipMeta,
+  type LocalClip,
+} from './src/standalone'
+import {
   addPending,
   cleanName,
+  getDeviceId,
   getPending,
   loadSettings,
   removePending,
@@ -53,7 +68,7 @@ import {
   type Settings,
 } from './src/settings'
 
-const APP_VERSION = '1.9.1'
+const APP_VERSION = '1.10.0'
 
 // Erreurs hors affichage (minuteries, callbacks natifs) : on les montre à l'écran
 // au lieu de laisser l'app se fermer.
@@ -113,12 +128,16 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { err
 function AppInner() {
   const [settings, setSettings] = useState<Settings>(() => loadSettings())
   const [info, setInfo] = useState<ConnectInfo | null>(null)
+  // mode autonome : filmer sans MOCAM Studio, vidéos gardées sur le téléphone
+  const [solo, setSolo] = useState(false)
   const cam = useCameraPermission()
   const mic = useMicrophonePermission()
 
   const updateSettings = useCallback((s: Settings) => {
     setSettings(s)
-    saveSettings(s)
+    // vidéos en attente et identifiant du téléphone : tenus à jour sur le disque seulement
+    const disk = loadSettings()
+    saveSettings({ ...s, pending: disk.pending, deviceId: disk.deviceId ?? s.deviceId })
   }, [])
 
   if (!cam.hasPermission || !mic.hasPermission) {
@@ -138,7 +157,7 @@ function AppInner() {
     )
   }
 
-  if (info == null) {
+  if (info == null && !solo) {
     return (
       <ConnectScreen
         settings={settings}
@@ -147,6 +166,7 @@ function AppInner() {
           updateSettings({ ...settings, lastQr: raw })
           setInfo(i)
         }}
+        onStandalone={() => setSolo(true)}
       />
     )
   }
@@ -155,7 +175,10 @@ function AppInner() {
       info={info}
       settings={settings}
       onSettings={updateSettings}
-      onDisconnect={() => setInfo(null)}
+      onDisconnect={() => {
+        setInfo(null)
+        setSolo(false)
+      }}
     />
   )
 }
@@ -166,10 +189,12 @@ function ConnectScreen({
   settings,
   onSettings,
   onConnect,
+  onStandalone,
 }: {
   settings: Settings
   onSettings: (s: Settings) => void
   onConnect: (i: ConnectInfo, raw: string) => void
+  onStandalone: () => void
 }) {
   const [scanning, setScanning] = useState(true)
   const [bad, setBad] = useState(false)
@@ -205,7 +230,7 @@ function ConnectScreen({
             : t('Visez le QR code affiché par MOCAM Studio sur le PC', 'Aim at the QR code shown by MOCAM Studio on the PC')}
         </Text>
       </View>
-      <View style={styles.side}>
+      <ScrollView style={{ flex: 2 }} contentContainerStyle={styles.sideContent}>
         <RNImage source={require('./assets/logo-mocam.png')} style={styles.logo} resizeMode="contain" accessibilityLabel="MOCAM" />
         <Text style={styles.label}>{t('Nom de cette caméra', 'Name of this camera')}</Text>
         <TextInput
@@ -235,7 +260,21 @@ function ConnectScreen({
             }}
           />
         ) : null}
-      </View>
+        <Btn
+          label={t('Mode autonome (sans PC)', 'Standalone mode (no PC)')}
+          onPress={() => {
+            done.current = true
+            setScanning(false)
+            onStandalone()
+          }}
+        />
+        <Text style={styles.small}>
+          {t(
+            'Chaque téléphone filme seul et garde ses vidéos ; vous les envoyez ensuite à MOCAM Studio.',
+            'Each phone films on its own and keeps its videos; you send them to MOCAM Studio afterwards.',
+          )}
+        </Text>
+      </ScrollView>
     </View>
   )
 }
@@ -311,12 +350,14 @@ function CaptureScreen({
   onSettings,
   onDisconnect,
 }: {
-  info: ConnectInfo
+  /** null : mode autonome (pas de PC) */
+  info: ConnectInfo | null
   settings: Settings
   onSettings: (s: Settings) => void
   onDisconnect: () => void
 }) {
   useKeepAwake()
+  const solo = info == null
   // Objectif principal (×1) seul : sur iPhone, la caméra « par défaut » peut être une
   // caméra virtuelle (LiDAR + grand-angle, double…), qu'on évite.
   const defaultBack = useCameraDevice('back')
@@ -485,7 +526,7 @@ function CaptureScreen({
   )
   const cameraRef = useRef<CameraRef>(null)
   const viewSize = useRef({ width: 1, height: 1 })
-  const [conn, setConn] = useState<{ state: ConnState; detail?: string }>({ state: 'connecting' })
+  const [conn, setConn] = useState<{ state: ConnState; detail?: string }>({ state: info ? 'connecting' : 'idle' })
   const [camStatus, setCamStatus] = useState<CamStatus>({})
   const [recording, setRecording] = useState<{ take: string; since: number } | null>(null)
   const [upload, setUpload] = useState<{ take: string; pct: number } | null>(null)
@@ -507,6 +548,11 @@ function CaptureScreen({
   const [previewAspect, setPreviewAspect] = useState(0)
   const [layout, setLayout] = useState({ width: 0, height: 0 })
   const clientRef = useRef<StudioClient | null>(null)
+  // mode autonome : métadonnées de la vidéo en cours ; vidéos gardées sur le téléphone
+  const soloMetaRef = useRef<ClipMeta | null>(null)
+  const [clips, setClips] = useState<LocalClip[]>(() => listClips())
+  const [clipsOpen, setClipsOpen] = useState(false)
+  const refreshClips = useCallback(() => setClips(listClips()), [])
   const camStatusRef = useRef<CamStatus>({})
   camStatusRef.current = camStatus
   const lockedRef = useRef(false)
@@ -593,6 +639,20 @@ function CaptureScreen({
           (filePath) => {
             setRecording(null)
             recorderRef.current = null
+            const sm = soloMetaRef.current
+            if (sm && sm.clip === take) {
+              // mode autonome : la vidéo reste sur le téléphone, avec son fichier .json
+              soloMetaRef.current = null
+              try {
+                sm.duration_s = Math.round(Number(rec.recordedDuration) * 100) / 100
+                saveClip(filePath, sm)
+                refreshClips()
+                flash(t(`Vidéo gardée sur le téléphone : ${sm.clip}`, `Video kept on the phone: ${sm.clip}`))
+              } catch (e) {
+                flash(t(`Vidéo non enregistrée : ${String(e)}`, `Video not saved: ${String(e)}`))
+              }
+              return
+            }
             addPending({ take, path: filePath, cam: nameRef.current })
             try {
               client?.send({
@@ -613,6 +673,10 @@ function CaptureScreen({
           },
         )
         const started = Date.now()
+        if (soloMetaRef.current && soloMetaRef.current.clip === take) {
+          soloMetaRef.current.started_at_ms = started
+          soloMetaRef.current.called_at_ms = called
+        }
         setRecording({ take, since: started })
         client?.send({ t: 'recording', take, called_at: called, started_at: started })
       } catch (e) {
@@ -620,8 +684,111 @@ function CaptureScreen({
         flash(t(`Impossible de démarrer : ${String(e)}`, `Couldn't start: ${String(e)}`))
       }
     },
-    [arm, uploadFile],
+    [arm, uploadFile, refreshClips],
   )
+
+  // ---------------------------------------------------------------- mode autonome
+  /** REC / Stop sur le téléphone, sans PC : la vidéo et son .json restent sur le téléphone. */
+  const soloBusy = useRef(false)
+  const soloToggle = useCallback(async () => {
+    if (recorderRef.current?.isRecording) {
+      await stopRef.current()
+      return
+    }
+    if (soloBusy.current) return
+    soloBusy.current = true
+    try {
+      await soloStart()
+    } finally {
+      soloBusy.current = false
+    }
+  }, [])
+  const soloStart = async () => {
+    const cam = nameRef.current
+    const id = clipId(cam, Date.now())
+    const ls = liveRef.current.lensSetup
+    soloMetaRef.current = {
+      app: 'MOCAM',
+      version: APP_VERSION,
+      cam,
+      device: getDeviceId(),
+      clip: id,
+      platform: Platform.OS,
+      model: (Platform.constants as any)?.Model ?? (Platform.constants as any)?.model ?? '',
+      os: String(Platform.Version),
+      started_at_ms: Date.now(),
+      fps: camStatusRef.current.fps ?? null,
+      resolution: liveRef.current.videoOutput.currentResolution ?? null,
+      lens: ls.used,
+      zoom: ls.zoom,
+      fov: ls.fov,
+      locked: lockedRef.current,
+      beeps_ms: [],
+    }
+    await startAtRef.current(id, Date.now())
+  }
+
+  const beep = useCallback(async () => {
+    try {
+      const at = await playBeep()
+      soloMetaRef.current?.beeps_ms?.push(at)
+    } catch (e) {
+      flash(t(`Bip impossible : ${String(e)}`, `Couldn't play the beep: ${String(e)}`))
+    }
+  }, [])
+
+  /** Envoie une vidéo du mode autonome à MOCAM Studio, qui la range dans sa prise. */
+  const sendClip = useCallback(async (c: LocalClip) => {
+    const client = clientRef.current
+    if (!client?.baseUrl) return false
+    const m = c.meta
+    const ext = /\.mov$/i.test(c.video.name) ? 'mov' : 'mp4'
+    const url =
+      `${client.baseUrl}/import/clip?token=${encodeURIComponent(client.token)}` +
+      `&cam=${encodeURIComponent(m.cam || nameRef.current)}&device=${encodeURIComponent(m.device || '')}` +
+      `&clip=${encodeURIComponent(m.clip || c.id)}&started_at=${m.started_at_ms || ''}` +
+      `&duration=${m.duration_s ?? ''}&ext=${ext}&meta=${encodeURIComponent(JSON.stringify({ ...m, sent: undefined }))}`
+    const task = c.video.createUploadTask(url, {
+      httpMethod: 'POST',
+      uploadType: UploadType.BINARY_CONTENT,
+      headers: { 'Content-Type': ext === 'mov' ? 'video/quicktime' : 'video/mp4' },
+    })
+    let last = 0
+    const sub = task.addListener('progress', (ev) => {
+      const sent = Number(ev.bytesSent)
+      const total = Number(ev.totalBytes)
+      if (Date.now() - last > 300 || sent === total) {
+        last = Date.now()
+        setUpload({ take: c.id, pct: total ? sent / total : 0 })
+      }
+    })
+    try {
+      const res = await task.uploadAsync()
+      if (res.status !== 200) throw new Error(`HTTP ${res.status}`)
+      let take = ''
+      try {
+        take = JSON.parse(res.body ?? '{}').take ?? ''
+      } catch {
+        // réponse sans détail
+      }
+      writeMeta({ ...m, sent: true })
+      flash(take ? t(`${c.id} rangée dans ${take}`, `${c.id} filed in ${take}`) : t('Vidéo envoyée au PC', 'Video sent to the PC'))
+      return true
+    } catch (e) {
+      flash(t(`Envoi de ${c.id} impossible : ${String(e)}`, `Couldn't send ${c.id}: ${String(e)}`))
+      return false
+    } finally {
+      sub.remove()
+      setUpload(null)
+      refreshClips()
+    }
+  }, [refreshClips])
+
+  const sendAllClips = useCallback(async () => {
+    for (const c of listClips().filter((x) => !x.meta.sent).reverse()) {
+      if (!(await sendClip(c))) break
+    }
+  }, [sendClip])
 
   const stop = useCallback(async () => {
     const rec = recorderRef.current
@@ -633,6 +800,18 @@ function CaptureScreen({
       }
     }
   }, [])
+
+  const startAtRef = useRef(startAt)
+  startAtRef.current = startAt
+  const stopRef = useRef(stop)
+  stopRef.current = stop
+
+  // bip de synchro prêt avant de filmer (le réglage du son ne change plus pendant l'enregistrement)
+  useEffect(() => {
+    if (!solo) return
+    void prepareBeep()
+    return () => releaseBeep()
+  }, [solo])
 
   // ---------------------------------------------------------------- réglages d'image
   const lock = useCallback(async (fastShutter: boolean) => {
@@ -817,6 +996,7 @@ function CaptureScreen({
 
   // ---------------------------------------------------------------- connexion
   useEffect(() => {
+    if (!info) return
     const client = new StudioClient(
       info,
       () => ({
@@ -954,7 +1134,7 @@ function CaptureScreen({
       : null
 
   const recSecs = recording ? Math.max(0, (now - recording.since) / 1000) : 0
-  const connColor = conn.state === 'connected' ? '#3ddc84' : conn.state === 'error' ? '#ff5252' : '#ffb300'
+  const connColor = solo ? '#5aa9ff' : conn.state === 'connected' ? '#3ddc84' : conn.state === 'error' ? '#ff5252' : '#ffb300'
 
   return (
     <View style={styles.full} onLayout={onLayout}>
@@ -972,6 +1152,7 @@ function CaptureScreen({
           enableDistortionCorrection={device.supportsDistortionCorrection ? true : undefined}
           orientationSource="interface"
           mirrorMode="off"
+          allowBackgroundAudioPlayback={solo}
           onSessionConfigSelected={onConfig}
           onError={(e) => {
             const msg = String(e?.message ?? e)
@@ -1007,7 +1188,9 @@ function CaptureScreen({
         <View style={[styles.dot, { backgroundColor: connColor }]} />
         <Text style={styles.camName}>{settings.name}</Text>
         <Text style={styles.small}>
-          {conn.state === 'connected' ? t('connecté à MOCAM Studio', 'connected to MOCAM Studio') : conn.detail ?? t('connexion…', 'connecting…')}
+          {solo
+            ? t('mode autonome : les vidéos restent sur ce téléphone', 'standalone mode: videos stay on this phone')
+            : conn.state === 'connected' ? t('connecté à MOCAM Studio', 'connected to MOCAM Studio') : conn.detail ?? t('connexion…', 'connecting…')}
         </Text>
         <View style={{ flex: 1 }} />
         {recording ? (
@@ -1058,21 +1241,40 @@ function CaptureScreen({
         </Text>
         {faceMode ? null : <View style={{ flex: 1 }} />}
         {upload ? <Text style={styles.small}>{t('Envoi', 'Sending')} {Math.round(upload.pct * 100)} %</Text> : null}
+        {solo || clips.length ? (
+          <Pressable
+            disabled={!!recording}
+            onPress={() => {
+              refreshClips()
+              setClipsOpen(true)
+            }}
+            style={[styles.smallBtn, recording ? { opacity: 0.4 } : null]}
+          >
+            <Text style={styles.smallBtnText}>
+              {solo
+                ? t(`Vidéos (${clips.length})`, `Videos (${clips.length})`)
+                : t(`Vidéos autonomes (${clips.filter((c) => !c.meta.sent).length})`, `Standalone videos (${clips.filter((c) => !c.meta.sent).length})`)}
+            </Text>
+          </Pressable>
+        ) : null}
+        {solo ? null : (
+          <Pressable
+            disabled={!!recording}
+            onPress={() => setFacing(faceMode ? 'back' : 'front')}
+            style={[styles.smallBtn, faceMode ? styles.faceOn : null, recording ? { opacity: 0.4 } : null]}
+          >
+            <Text style={styles.smallBtnText}>{faceMode ? t('Visage : oui', 'Face: on') : t('Visage', 'Face')}</Text>
+          </Pressable>
+        )}
         <Pressable
-          disabled={!!recording}
-          onPress={() => setFacing(faceMode ? 'back' : 'front')}
-          style={[styles.smallBtn, faceMode ? styles.faceOn : null, recording ? { opacity: 0.4 } : null]}
-        >
-          <Text style={styles.smallBtnText}>{faceMode ? t('Visage : oui', 'Face: on') : t('Visage', 'Face')}</Text>
-        </Pressable>
-        <Pressable
-          style={styles.smallBtn}
+          style={[styles.smallBtn, solo && recording ? { opacity: 0.4 } : null]}
+          disabled={solo && !!recording}
           onPress={() => {
             void stop()
             onDisconnect()
           }}
         >
-          <Text style={styles.smallBtnText}>{t('Déconnecter', 'Disconnect')}</Text>
+          <Text style={styles.smallBtnText}>{solo ? t('Quitter', 'Exit') : t('Déconnecter', 'Disconnect')}</Text>
         </Pressable>
       </View>
 
@@ -1091,6 +1293,69 @@ function CaptureScreen({
             {conn.state !== 'connected' ? t('Non connecté', 'Not connected') : recording ? t('Arrêter', 'Stop') : upload ? t('Envoi…', 'Sending…') : t('REC visage', 'REC face')}
           </Text>
         </View>
+      ) : null}
+      {solo && !faceMode ? (
+        <View style={[styles.soloSide, { right: 16 + insets.right }]} pointerEvents="box-none">
+          <Pressable
+            accessibilityLabel={recording ? t("Arrêter l'enregistrement", 'Stop recording') : t('Enregistrer', 'Record')}
+            onPress={() => void soloToggle()}
+            style={styles.faceRec}
+          >
+            <View style={recording ? styles.faceRecStop : styles.faceRecDot} />
+          </Pressable>
+          <Pressable
+            accessibilityLabel={t('Jouer le bip de synchro', 'Play the sync beep')}
+            onPress={() => void beep()}
+            style={styles.beepBtn}
+          >
+            <Text style={styles.beepText}>{t('Bip', 'Beep')}</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => void (locked ? unlock() : lock(true))}
+            style={[styles.smallBtn, locked ? styles.faceOn : null, { backgroundColor: '#0008' }]}
+          >
+            <Text style={styles.smallBtnText}>{locked ? t('Expo bloquée', 'Exposure locked') : t("Bloquer l'expo", 'Lock exposure')}</Text>
+          </Pressable>
+        </View>
+      ) : null}
+      {solo && !recording && !clipsOpen && clips.length === 0 ? (
+        <View style={[styles.soloHelp, { left: 16 + insets.left }]} pointerEvents="none">
+          <Text style={styles.soloHelpTitle}>{t('Filmer sans PC', 'Filming without a PC')}</Text>
+          <Text style={styles.small}>
+            {t(
+              "1. Lancez REC sur chaque téléphone.\n2. Appuyez sur Bip sur UN seul téléphone : tous l'entendent, c'est la synchro.\n3. Jouez la scène, re-Bip juste avant la fin, puis Stop partout.\n4. Plus tard, connectez chaque téléphone à MOCAM Studio et envoyez ses vidéos : celles filmées ensemble forment une prise.",
+              '1. Start REC on every phone.\n2. Press Beep on ONE phone only: they all hear it, that is the sync.\n3. Act the scene, Beep again just before the end, then Stop everywhere.\n4. Later, connect each phone to MOCAM Studio and send its videos: those filmed together make one take.',
+            )}
+          </Text>
+        </View>
+      ) : null}
+      {clipsOpen ? (
+        <ClipsPanel
+          clips={clips}
+          solo={solo}
+          connected={!solo && conn.state === 'connected'}
+          busy={!!upload}
+          insets={insets}
+          onClose={() => setClipsOpen(false)}
+          onSend={(c) => void sendClip(c)}
+          onSendAll={() => void sendAllClips()}
+          onDelete={(c) => {
+            deleteClip(c)
+            refreshClips()
+          }}
+          onShare={async (c) => {
+            try {
+              if (!(await Sharing.isAvailableAsync())) throw new Error(t('partage indisponible', 'sharing unavailable'))
+              await Sharing.shareAsync(c.video.uri, {
+                mimeType: 'video/mp4',
+                UTI: 'public.mpeg-4',
+                dialogTitle: c.id,
+              })
+            } catch (e) {
+              flash(t(`Partage impossible : ${String(e)}`, `Couldn't share: ${String(e)}`))
+            }
+          }}
+        />
       ) : null}
       {banner ? (
         <View style={styles.banner}>
@@ -1180,6 +1445,114 @@ function recordedArea(
 
 // ============================================================================ UI
 
+// ============================================================================ vidéos du mode autonome
+
+function fmtSize(b?: number) {
+  if (!b) return ''
+  return b > 1e9 ? `${num(Math.round(b / 1e8) / 10)} ${t('Go', 'GB')}` : `${Math.round(b / 1e6)} ${t('Mo', 'MB')}`
+}
+
+function fmtDate(ms: number) {
+  if (!ms) return ''
+  const d = new Date(ms)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getDate())}/${p(d.getMonth() + 1)} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
+function ClipsPanel({
+  clips,
+  solo,
+  connected,
+  busy,
+  insets,
+  onClose,
+  onSend,
+  onSendAll,
+  onDelete,
+  onShare,
+}: {
+  clips: LocalClip[]
+  solo: boolean
+  connected: boolean
+  busy: boolean
+  insets: { left: number; right: number; top: number; bottom: number }
+  onClose: () => void
+  onSend: (c: LocalClip) => void
+  onSendAll: () => void
+  onDelete: (c: LocalClip) => void
+  onShare: (c: LocalClip) => void
+}) {
+  const [confirm, setConfirm] = useState<string | null>(null)
+  const unsent = clips.filter((c) => !c.meta.sent).length
+  let free = ''
+  try {
+    free = fmtSize(Paths.availableDiskSpace)
+  } catch {
+    free = ''
+  }
+  return (
+    <View style={[styles.panel, { paddingTop: 12 + insets.top, paddingLeft: 16 + insets.left, paddingRight: 16 + insets.right, paddingBottom: 12 + insets.bottom }]}>
+      <View style={styles.panelHead}>
+        <Text style={styles.panelTitle}>{t('Vidéos sur ce téléphone', 'Videos on this phone')}</Text>
+        <View style={{ flex: 1 }} />
+        {connected && unsent ? (
+          <Pressable disabled={busy} onPress={onSendAll} style={[styles.smallBtn, styles.faceOn, busy ? { opacity: 0.4 } : null]}>
+            <Text style={styles.smallBtnText}>{t(`Tout envoyer à MOCAM Studio (${unsent})`, `Send all to MOCAM Studio (${unsent})`)}</Text>
+          </Pressable>
+        ) : null}
+        <Pressable onPress={onClose} style={styles.smallBtn} hitSlop={8}>
+          <Text style={styles.smallBtnText}>{t('Fermer', 'Close')}</Text>
+        </Pressable>
+      </View>
+      <Text style={styles.small}>
+        {solo
+          ? t(
+              "Pour les traiter : connectez ce téléphone à MOCAM Studio (scannez le QR code), ouvrez Vidéos autonomes et envoyez-les. Ou partagez-les vers le PC, puis Prises › Importer des vidéos dans le Studio.",
+              'To process them: connect this phone to MOCAM Studio (scan the QR code), open Standalone videos and send them. Or share them to the PC, then Takes › Import videos in the Studio.',
+            )
+          : t(
+              'Le Studio range chaque vidéo dans la prise filmée au même moment par les autres téléphones.',
+              'The Studio files each video in the take filmed at the same time by the other phones.',
+            )}
+        {free ? t(`  Espace libre : ${free}.`, `  Free space: ${free}.`) : ''}
+      </Text>
+      <ScrollView style={{ flex: 1, marginTop: 8 }}>
+        {clips.length === 0 ? (
+          <Text style={[styles.text, { marginTop: 20 }]}>{t('Aucune vidéo pour l\'instant.', 'No videos yet.')}</Text>
+        ) : null}
+        {clips.map((c) => (
+          <View key={c.id} style={styles.clipRow}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.clipName}>{c.id}</Text>
+              <Text style={styles.small}>
+                {[fmtDate(c.meta.started_at_ms), c.meta.duration_s ? `${num(Math.round(c.meta.duration_s))} s` : '',
+                  fmtSize(c.meta.size), c.meta.sent ? t('envoyée au Studio', 'sent to the Studio') : ''].filter(Boolean).join(' · ')}
+              </Text>
+            </View>
+            {connected ? (
+              <Pressable disabled={busy} onPress={() => onSend(c)} style={[styles.smallBtn, busy ? { opacity: 0.4 } : null]}>
+                <Text style={styles.smallBtnText}>{c.meta.sent ? t('Renvoyer', 'Send again') : t('Envoyer', 'Send')}</Text>
+              </Pressable>
+            ) : null}
+            <Pressable onPress={() => onShare(c)} style={styles.smallBtn}>
+              <Text style={styles.smallBtnText}>{t('Partager', 'Share')}</Text>
+            </Pressable>
+            {confirm === c.id ? (
+              <Pressable onPress={() => { setConfirm(null); onDelete(c) }} style={[styles.smallBtn, { borderColor: '#ff5252', backgroundColor: '#ff525233' }]}>
+                <Text style={styles.smallBtnText}>{t('Confirmer', 'Confirm')}</Text>
+              </Pressable>
+            ) : (
+              <Pressable onPress={() => setConfirm(c.id)} style={styles.smallBtn}>
+                <Text style={styles.smallBtnText}>{t('Supprimer', 'Delete')}</Text>
+              </Pressable>
+            )}
+          </View>
+        ))}
+      </ScrollView>
+    </View>
+  )
+}
+
 function Btn({ label, onPress }: { label: string; onPress: () => void }) {
   return (
     <Pressable style={({ pressed }) => [styles.btn, pressed && { opacity: 0.7 }]} onPress={onPress}>
@@ -1196,6 +1569,7 @@ const styles = StyleSheet.create({
   scanFrame: { width: 220, height: 220, borderWidth: 3, borderColor: '#fff', borderRadius: 16, opacity: 0.8 },
   scanHint: { position: 'absolute', bottom: 16, color: '#fff', fontSize: 15, backgroundColor: '#0008', padding: 6 },
   side: { flex: 2, padding: 20, justifyContent: 'center' },
+  sideContent: { flexGrow: 1, padding: 20, justifyContent: 'center' },
   title: { color: '#fff', fontSize: 28, fontWeight: '700', marginBottom: 12 },
   logo: { width: 124, height: 64, marginBottom: 14 },
   label: { color: '#bbb', fontSize: 14, marginBottom: 4 },
@@ -1235,6 +1609,19 @@ const styles = StyleSheet.create({
   },
   faceRecDot: { width: 56, height: 56, borderRadius: 28, backgroundColor: '#ff3b30' },
   faceRecStop: { width: 30, height: 30, borderRadius: 6, backgroundColor: '#ff3b30' },
+  soloSide: { position: 'absolute', top: 0, bottom: 0, justifyContent: 'center', alignItems: 'center', gap: 14 },
+  beepBtn: {
+    width: 64, height: 64, borderRadius: 32, borderWidth: 3, borderColor: '#5aa9ff',
+    alignItems: 'center', justifyContent: 'center', backgroundColor: '#0008',
+  },
+  beepText: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  soloHelp: { position: 'absolute', top: 56, maxWidth: 420, backgroundColor: '#000b', borderRadius: 10, padding: 12, gap: 6 },
+  soloHelpTitle: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  panel: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: '#11141bf2' },
+  panelTitle: { color: '#fff', fontSize: 18, fontWeight: '700' },
+  panelHead: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 6 },
+  clipRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#ffffff1a' },
+  clipName: { color: '#fff', fontSize: 15, fontWeight: '600' },
   recText: { color: '#ff3b30', fontSize: 18, fontWeight: '700' },
   smallBtn: { borderWidth: 1, borderColor: '#aaa', borderRadius: 6, paddingHorizontal: 10, paddingVertical: 4 },
   smallBtnText: { color: '#fff', fontSize: 13 },

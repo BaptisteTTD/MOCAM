@@ -5,6 +5,16 @@
 //   frags    : derniers recours, morceaux remplacés dans un texte non reconnu
 window.MOCAM_I18N = {
 exact: {
+  // ------------------------------------------------------------ mode autonome : import des vidéos
+  'Importer des vidéos…': 'Import videos…',
+  'Vidéos filmées en mode autonome : sélectionnez-les toutes, avec leurs fichiers .json. Celles filmées en même temps forment une prise.':
+    'Videos shot in standalone mode: select them all, with their .json files. Those shot at the same time make one take.',
+  'Choisissez des vidéos MP4 ou MOV': 'Choose MP4 or MOV videos',
+  "Filmez-en une depuis l'onglet Tournage,": 'Shoot one from the Shoot tab,', 'ou importez les vidéos du mode autonome.': 'or import the videos from standalone mode.',
+  'vidéo attendue : MP4 ou MOV': 'video expected: MP4 or MOV', 'refusée': 'refused',
+  "  ATTENTION : forte dérive entre les bips, vérifiez les cadences.": '  WARNING: large drift between the beeps, check the frame rates.',
+  "  ATTENTION : synchro audio peu fiable. Jouez le bip de synchro (bouton Bip) pendant que tous les téléphones filment, ou faites un clap net.":
+    '  WARNING: unreliable audio sync. Play the sync beep (Beep button) while every phone is filming, or make a sharp clap.',
   // ------------------------------------------------------------ prises : vidéos et cadence
   'Vidéos des caméras': 'Camera videos', 'Aperçu 3D': '3D preview', 'Lire toutes les vidéos': 'Play all videos',
   'Images/s du FBX': 'FBX frames/s', 'Images/s': 'Frames/s',
@@ -225,6 +235,16 @@ exact: {
   'déjà en enregistrement': 'already recording',
 },
 patterns: [
+  // ------------------------------------------------------------ mode autonome
+  ['Envoi {0}/{1} : {2}…', 'Sending {0}/{1}: {2}…'],
+  ['{0} : envoi impossible ({1})', "{0}: couldn't send ({1})"],
+  ['{0:n} vidéos importées : {1:n} prises ({2})', '{0} videos imported: {1} takes ({2})'],
+  ['{0:n} vidéo(s) importée(s) dans {1}', '{0} video(s) imported into {1}'],
+  ['Vidéo de {0} rangée dans {1}', '{0} video filed in {1}'],
+  ['  {0} : décalage {1} ms par rapport à {2} ({3} bip(s), dérive {4} ms)', '  {0}: offset {1} ms from {2} ({3} beep(s), drift {4} ms)'],
+  ['  {0} : décalage {1} ms par rapport à {2} ({3} bip(s))', '  {0}: offset {1} ms from {2} ({3} beep(s))'],
+  ['  {0} : pas de bip commun, synchro par le clap : décalage {1} ms (confiance {2})', '  {0}: no common beep, synced by the clap: offset {1} ms (confidence {2})'],
+  ['  {0} : ni bip ni clap net, synchro par les horloges des téléphones : {1} ms (approximatif)', "  {0}: no beep or clear clap, synced by the phones' clocks: {1} ms (approximate)"],
   // ------------------------------------------------------------ interface
   ['{0:n} caméras', '{0} cameras'], ['{0:n} caméra', '{0} camera'], ['{0:n} caméras connectées', '{0} cameras connected'],
   ['{0:n} caméra sur {1:n} vérifiée', '{0} of {1} cameras checked'], ['{0:n} caméras sur {1:n} vérifiées', '{0} of {1} cameras checked'],

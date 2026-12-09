@@ -136,3 +136,33 @@ def match_chirps(peaks, offsets_s, tol=0.08):
             if score > best_score:
                 best, best_score = m, score
     return best
+
+
+def align_chirp_sets(ref, other, prior=None, window=None, tol=0.03):
+    """Mode autonome : bips joués par un téléphone, à des instants inconnus. Les écarts entre
+    bips sont les mêmes dans toutes les pistes : on cherche le décalage d qui superpose le plus
+    de bips (un son à t dans ref est à t + d dans other). prior/window : décalage approximatif
+    donné par les horloges des téléphones, pour écarter les faux appariements.
+    Renvoie (d, nombre de bips appariés, dérive en s entre le premier et le dernier) ou None."""
+    if not ref or not other:
+        return None
+    best, best_score = None, -1.0
+    for a, _ in ref:
+        for b, _ in other:
+            d0 = b - a
+            if prior is not None and window is not None and abs(d0 - prior) > window:
+                continue
+            pairs, score = [], 0.0
+            for ta, ca in ref:
+                cand = [(abs(tb - ta - d0), tb, cb) for tb, cb in other if abs(tb - ta - d0) < tol]
+                if cand:
+                    _, tb, cb = min(cand)
+                    pairs.append((ta, tb))
+                    score += 1000 + min(ca, cb)
+            if score > best_score:
+                best, best_score = pairs, score
+    if not best:
+        return None
+    diffs = [tb - ta for ta, tb in best]
+    drift = diffs[-1] - diffs[0] if len(diffs) > 1 else None
+    return float(np.mean(diffs)), len(best), drift

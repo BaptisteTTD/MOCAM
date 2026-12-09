@@ -39,3 +39,21 @@ Décalage = c − (s0 + s1)/2, on garde l'échange au plus petit aller-retour.
 - `{"t":"recorded","take","duration","size"}` puis envoi HTTP `POST /upload?token=…&cam=…&take=…`
   (corps = fichier brut) avec `{"t":"upload","take","sent","total"}` pendant l'envoi.
 - Binaire : 1er octet = 1 (aperçu) ou 2 (image pleine résolution), puis le JPEG.
+
+## Mode autonome (sans PC)
+Le téléphone filme seul (bouton « Mode autonome » de l'écran de connexion) et garde ses vidéos dans
+`Documents/MOCAM/<caméra>_AAAAMMJJ-HHMMSS.mp4`, chacune avec un `.json` : `cam`, `device` (identifiant
+du téléphone), `clip`, `started_at_ms` (horloge du téléphone), `duration_s`, `fps`, `resolution`,
+`lens`, `zoom`, `fov`, `locked`, `beeps_ms`, `sent`. La synchro se fait au son : le bouton Bip joue le
+même signal que le PC (`sync.CHIRP`), sur un seul téléphone ; tous l'enregistrent.
+
+Envoi au PC une fois connecté : `POST /import/clip?token=…&cam=…&device=…&clip=…&started_at=…&duration=…&ext=mp4&meta=<json>`
+(corps = vidéo brute), réponse `{"ok":true,"take","cam"}`. Le Studio range la vidéo dans la prise
+autonome dont un enregistrement recouvre le sien (à 2 s près) et qui n'a pas encore de vidéo de ce
+téléphone ; sinon il crée une prise. Renvoyer la même vidéo (`device` + `clip`) remplace l'ancienne.
+L'onglet Prises importe aussi des fichiers (même route, `filename=` et `batch=` ; sans heure connue,
+les vidéos d'un même import vont dans la même prise).
+
+`take.json` d'une prise autonome : `"standalone": true`, et pour chaque caméra les champs ci-dessus.
+Au traitement, les bips sont cherchés dans chaque vidéo et superposés (l'écart entre les bips est le
+même partout) ; les horloges guident l'appariement, puis le clap, puis les horloges seules en secours.

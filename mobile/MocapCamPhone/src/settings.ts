@@ -11,6 +11,9 @@ export interface Settings {
   name: string
   lastQr?: string
   pending?: PendingUpload[]
+  /** identifiant de ce téléphone (mode autonome : deux vidéos d'un même téléphone ne vont
+   *  jamais dans la même prise) */
+  deviceId?: string
 }
 
 const file = () => new File(Paths.document, 'mocapcam_settings.json')
@@ -58,4 +61,13 @@ export function removePending(take: string) {
 
 export function getPending(): PendingUpload[] {
   return loadSettings().pending ?? []
+}
+
+/** Identifiant de ce téléphone, créé au premier usage. */
+export function getDeviceId(): string {
+  const s = loadSettings()
+  if (s.deviceId) return s.deviceId
+  const id = Array.from({ length: 12 }, () => Math.floor(Math.random() * 36).toString(36)).join('')
+  saveSettings({ ...s, deviceId: id })
+  return id
 }

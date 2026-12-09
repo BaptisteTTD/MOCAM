@@ -426,7 +426,13 @@ function setLang(l) { try { localStorage.setItem('mocam-lang', l); } catch (e) {
 
 <!-- ======================================================== Prises -->
 <main class="page" id="pTakes">
-  <div class="takes-list" id="takesList"></div>
+  <div class="takes-list">
+    <div class="face-new" id="takesImport">
+      <button class="btn" onclick="$('takeFiles').click()">Importer des vidéos…</button>
+      <p class="hint" style="margin:0" id="takesImportHint">Vidéos filmées en mode autonome : sélectionnez-les toutes, avec leurs fichiers .json. Celles filmées en même temps forment une prise.</p>
+    </div>
+    <div id="takesList"></div>
+  </div>
   <section class="detail" id="takeDetail"></section>
 </main>
 
@@ -438,6 +444,7 @@ function setLang(l) { try { localStorage.setItem('mocam-lang', l); } catch (e) {
   </div>
   <section class="detail" id="faceDetail"></section>
 </main>
+<input type="file" id="takeFiles" accept="video/*,.mp4,.mov,.json" multiple hidden>
 <input type="file" id="faceFile" accept="video/*,.mp4,.mov,.m4v,.avi,.mkv,.webm" hidden>
 
 <main class="page" id="pChars">
@@ -498,7 +505,7 @@ function setLang(l) { try { localStorage.setItem('mocam-lang', l); } catch (e) {
 <script>
 let ws, S = null, serverDelta = 0, takeTyped = false, selTake = null, logText = '';
 const autoAnimated = new Set();   // prises où le personnage par défaut a été lancé automatiquement
-const UI_VERSION = '1.15.0';   // doit correspondre à STUDIO_VERSION (studio_server.py)
+const UI_VERSION = '1.16.0';   // doit correspondre à STUDIO_VERSION (studio_server.py)
 function newerVersion(a, b) {
   const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
   for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
@@ -781,7 +788,7 @@ function renderTakesList() {
       <span class="n">${esc(t.name)}</span><span class="st">${takeStatus(t)}</span>
       <span class="s">${t.created ? esc(t.created.slice(0, 16).replace(' ', ', ')) : ''}${t.duration ? (t.created ? ', ' : '') + fr(t.duration) + ' s' : ''}</span>
       <span class="s" style="justify-self:end">${t.videos.length} vidéo${t.videos.length > 1 ? 's' : ''}</span>
-    </div>`).join('') : '<div class="empty-page">Aucune prise pour l\'instant.<br>Filmez-en une depuis l\'onglet Tournage.</div>';
+    </div>`).join('') : '<div class="empty-page">Aucune prise pour l\'instant.<br>Filmez-en une depuis l\'onglet Tournage,<br>ou importez les vidéos du mode autonome.</div>';
 }
 function selectTake(n) { selTake = n; renderTakesList(); renderTakeDetail(true); }
 function deleteTake(n) {
@@ -1205,6 +1212,42 @@ async function uploadFace(file) {
 $('faceFile').onchange = (e) => { uploadFace(e.target.files[0]); e.target.value = ''; };
 $('pFace').addEventListener('dragover', (e) => e.preventDefault());
 $('pFace').addEventListener('drop', (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) uploadFace(f); });
+
+// ---------------------------------------------------------------- import des vidéos du mode autonome
+async function importTakeFiles(files) {
+  files = [...files];
+  const vids = files.filter(f => /\.(mp4|mov)$/i.test(f.name));
+  if (!vids.length) { toast('Choisissez des vidéos MP4 ou MOV', 'error'); return; }
+  // fichier .json écrit par l'app à côté de chaque vidéo : caméra, heure de départ, objectif…
+  const side = {};
+  for (const f of files.filter(f => /\.json$/i.test(f.name))) {
+    try { side[f.name.replace(/\.json$/i, '').toLowerCase()] = JSON.parse(await f.text()); } catch (e) { /* ignoré */ }
+  }
+  const batch = Math.random().toString(36).slice(2);
+  const takes = new Set();
+  let n = 0;
+  for (const f of vids) {
+    n++;
+    $('takesImportHint').textContent = `Envoi ${n}/${vids.length} : ${f.name}…`;
+    const meta = side[f.name.replace(/\.(mp4|mov)$/i, '').toLowerCase()];
+    let url = `/import/clip?filename=${encodeURIComponent(f.name)}&batch=${batch}`;
+    if (meta) url += `&meta=${encodeURIComponent(JSON.stringify(meta))}`;
+    try {
+      const r = await fetch(url, { method: 'POST', body: f });
+      const j = await r.json();
+      if (j.ok) takes.add(j.take); else toast(`${f.name} : ${j.message || 'refusée'}`, 'error');
+    } catch (e) { toast(`${f.name} : envoi impossible (${e})`, 'error'); }
+  }
+  $('takesImportHint').textContent = T('Vidéos filmées en mode autonome : sélectionnez-les toutes, avec leurs fichiers .json. Celles filmées en même temps forment une prise.');
+  if (takes.size) {
+    const L = [...takes].sort();
+    selTake = L[0];
+    toast(L.length > 1 ? `${vids.length} vidéos importées : ${L.length} prises (${L.join(', ')})` : `${vids.length} vidéo(s) importée(s) dans ${L[0]}`, 'ok');
+  }
+}
+$('takeFiles').onchange = (e) => { importTakeFiles(e.target.files); e.target.value = ''; };
+$('pTakes').addEventListener('dragover', (e) => e.preventDefault());
+$('pTakes').addEventListener('drop', (e) => { e.preventDefault(); if (e.dataTransfer.files.length) importTakeFiles(e.dataTransfer.files); });
 
 // ---------------------------------------------------------------- rendu global
 function render() {
