@@ -44,3 +44,24 @@ def _build_swap():
 
 
 SWAP_LR = _build_swap()
+
+# Le détecteur 2D inverse souvent gauche et droite pour tout le corps, mais parfois pour les
+# jambes seules (acteur de profil). Haut et bas du corps sont donc traités séparément.
+_LOWER = ("hip", "knee", "ankle", "big_toe", "small_toe", "heel")
+LOWER_IDX = [INDEX[f"{s}_{n}"] for s in ("l", "r") for n in _LOWER]
+SWAP_LOWER = list(range(133))
+SWAP_UPPER = list(range(133))
+for _i in range(133):
+    if SWAP_LR[_i] != _i:
+        (SWAP_LOWER if _i in LOWER_IDX else SWAP_UPPER)[_i] = SWAP_LR[_i]
+
+
+def swap_perm(upper, lower):
+    """Permutation des 133 points : gauche/droite échangés pour le haut (épaules, bras, mains,
+    yeux, oreilles) et/ou le bas du corps (hanches, jambes, pieds)."""
+    p = list(range(133))
+    if upper:
+        p = [p[k] for k in SWAP_UPPER]
+    if lower:
+        p = [p[k] for k in SWAP_LOWER]
+    return p

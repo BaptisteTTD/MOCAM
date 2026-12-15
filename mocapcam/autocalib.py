@@ -11,7 +11,7 @@ from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix
 from scipy.spatial.transform import Rotation
 
-from .skeleton import BODY_IDX, SWAP_LR
+from .skeleton import BODY_IDX
 from . import triangulate as tri
 
 NCP = 9  # paramètres par caméra : rotation (3), translation (3), log focale, k1, k2
@@ -50,8 +50,8 @@ def collect(cams, poses, delays, fps, volume, cfg, max_frames=240, min_score=0.5
                 continue
             j, p = pk
             kp, sc = poses[v]["kp"][j, p], poses[v]["sc"][j, p]
-            if v > 0 and flips[v - 1]:
-                kp, sc = kp[SWAP_LR], sc[SWAP_LR]
+            if flips[v] is not None:
+                kp, sc = kp[flips[v]], sc[flips[v]]
             per_cam.append((kp, tri.score_weight(sc, sref)))
         for jt in BODY_IDX:
             if not np.isfinite(X[i, jt]).all():

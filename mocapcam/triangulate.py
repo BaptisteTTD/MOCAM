@@ -1,12 +1,14 @@
 """Reconstruction 3D : choix de la personne, correction des inversions gauche/droite,
 triangulation pondérée, rejet des points aberrants, comblement des trous, lissage."""
 import itertools
+import warnings
 
 import cv2
 import numpy as np
 from scipy.signal import butter, filtfilt
 
-from .skeleton import CORE_IDX, SWAP_LR, HAND_IDX, FACE_IDX, INDEX, LHAND_IDX, RHAND_IDX
+from .skeleton import (CORE_IDX, HAND_IDX, FACE_IDX, INDEX, JOINT_NAMES as _NAMES, LHAND_IDX, LOWER_IDX,
+                       RHAND_IDX, SWAP_LOWER, SWAP_UPPER, swap_perm)
 
 
 def undistort_normalized(pts, K, dist):
@@ -92,12 +94,85 @@ def _segment_lengths(Xcore):
 
 
 def _structure_dev(lengths, ref):
-    """Écart relatif moyen aux longueurs de référence (0 = corps parfaitement constant)."""
+    """Écart relatif moyen aux longueurs de référence (0 = corps parfaitement constant).
+    lengths (..., n_segments) ; renvoie un flottant, ou un tableau pour plusieurs corps."""
     r = ref[SEG_GROUP]
     with np.errstate(invalid="ignore", divide="ignore"):
-        d = np.minimum(np.abs(lengths / r - 1.0), 1.0)
-    d = d[np.isfinite(d)]
-    return float(d.mean()) if d.size >= 3 else 0.5
+        d = np.minimum(np.abs(np.asarray(lengths, float) / r - 1.0), 1.0)
+    ok = np.isfinite(d)
+    n = ok.sum(-1)
+    out = np.where(n >= 3, np.where(ok, d, 0.0).sum(-1) / np.maximum(n, 1), 0.5)
+    return float(out) if np.ndim(out) == 0 else out
+
+
+# Points triangulés pour départager les hypothèses : le corps, plus la tête et les pieds qui
+# disent de quel côté l'acteur regarde (le nez et les orteils sont devant).
+_HYP_NAMES = ("l_shoulder", "r_shoulder", "l_elbow", "r_elbow", "l_wrist", "r_wrist",
+              "l_hip", "r_hip", "l_knee", "r_knee", "l_ankle", "r_ankle",
+              "nose", "l_eye", "r_eye", "l_ear", "r_ear",
+              "l_big_toe", "l_small_toe", "l_heel", "r_big_toe", "r_small_toe", "r_heel")
+HYP_IDX = [INDEX[n] for n in _HYP_NAMES]
+_H = {n: i for i, n in enumerate(_HYP_NAMES)}
+_NCORE = len(CORE_IDX)
+assert HYP_IDX[:_NCORE] == CORE_IDX
+_HYP_LOWER = np.array([INDEX[n] in LOWER_IDX for n in _HYP_NAMES])
+# échange gauche/droite des étiquettes 3D, haut ou bas du corps, en indices de HYP_IDX
+_HSW_U = np.array([_H[_NAMES[SWAP_UPPER[g]]] for g in HYP_IDX])
+_HSW_L = np.array([_H[_NAMES[SWAP_LOWER[g]]] for g in HYP_IDX])
+
+
+def _unit(v):
+    n = np.linalg.norm(v, axis=-1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(n > 1e-9, v / n, np.nan)
+
+
+def _cos(a, b):
+    c = np.sum(_unit(a) * _unit(b), -1)
+    return np.where(np.isfinite(c), c, 0.0)
+
+
+def chirality(Xh):
+    """Cohérence anatomique de l'étiquetage gauche/droite d'un corps 3D (Z vers le haut).
+    Xh (..., len(HYP_IDX), 3). Renvoie (haut, bas, torsion), cosinus dans [-1, 1] :
+    haut : l'avant des épaules (gauche -> droite, vers le haut) va du côté du nez ;
+    bas : l'avant du bassin va du côté des orteils et des genoux pliés ;
+    torsion : épaules et bassin orientés dans le même sens (pas de buste tourné de 180°).
+    0 quand on ne peut pas mesurer. Inverser les étiquettes d'un groupe change le signe."""
+    g = lambda n: Xh[..., _H[n], :]
+    hip = (g("l_hip") + g("r_hip")) / 2
+    sh = (g("l_shoulder") + g("r_shoulder")) / 2
+    up = sh - hip
+    up = np.where(np.isfinite(up), up, np.array([0.0, 0.0, 1.0]))
+    lat_s, lat_h = g("l_shoulder") - g("r_shoulder"), g("l_hip") - g("r_hip")
+    ears = (g("l_ear") + g("r_ear")) / 2
+    eyes = (g("l_eye") + g("r_eye")) / 2
+    mid = np.where(np.isfinite(ears), ears, eyes)
+    head = g("nose") - mid
+    c_up = _cos(np.cross(lat_s, up), head)
+    fwd_l = np.cross(lat_h, up)
+    feet = 0.0
+    for s in ("l", "r"):
+        toe = (g(f"{s}_big_toe") + g(f"{s}_small_toe")) / 2 - g(f"{s}_heel")
+        feet = feet + np.where(np.isfinite(toe), toe, 0.0)
+        H, K, A = g(f"{s}_hip"), g(f"{s}_knee"), g(f"{s}_ankle")
+        u = _unit(A - H)
+        o = (K - H) - u * np.sum((K - H) * u, -1, keepdims=True)    # genou plié : vers l'avant
+        o = np.where(np.isfinite(o), o, 0.0)
+        on = np.linalg.norm(o, axis=-1, keepdims=True)
+        # genou nettement plié (> 4 cm de la ligne hanche-cheville) : il indique l'avant
+        feet = feet + 0.15 * o / np.maximum(on, 1e-9) * np.clip(on / 0.04 - 1, 0, 1)
+    c_low = _cos(fwd_l, feet)
+    c_tw = _cos(lat_s, lat_h)
+    return c_up, c_low, c_tw
+
+
+def _relabel(Xh, au, al):
+    if au:
+        Xh = Xh[..., _HSW_U, :]
+    if al:
+        Xh = Xh[..., _HSW_L, :]
+    return Xh
 
 
 def reconstruct(cams, poses, delays, fps, volume, cfg=None, log=print, frames=None,
@@ -106,9 +181,14 @@ def reconstruct(cams, poses, delays, fps, volume, cfg=None, log=print, frames=No
     delays[v] : décalage (s) de la vue v par rapport à la vue 0 (référence).
     Retourne X (T,133,3) en mètres dans le repère du sol, et des statistiques.
 
-    Pour chaque image, toutes les hypothèses (quelle personne dans chaque vue, gauche/droite
-    inversées ou non) sont triangulées. On retient celle qui combine faible erreur de
-    reprojection, corps de proportions constantes, et bassin proche de l'image précédente."""
+    Pour chaque image, toutes les hypothèses sont triangulées : quelle personne dans chaque
+    vue, et, dans chaque vue (la référence comprise), gauche/droite inversés ou non pour le
+    haut et pour le bas du corps. Une hypothèse est notée sur l'erreur de reprojection, la
+    constance des longueurs du corps et la cohérence anatomique (nez et pieds devant, buste
+    dans le sens du bassin) ; le choix est fait sur toute la prise à la fois (Viterbi) en
+    imposant la continuité de chaque articulation d'une image à l'autre.
+    choices[i] = (personne choisie par vue (image, indice) ou None, permutation des 133
+    points de chaque vue ou None)."""
     cfg = cfg or {}
     V = len(cams)
     Rt = np.stack([np.hstack([c["R"], np.asarray(c["t"], float).reshape(3, 1)]) for c in cams])
@@ -117,30 +197,38 @@ def reconstruct(cams, poses, delays, fps, volume, cfg=None, log=print, frames=No
     sref = score_reference(poses)
     max_err_px = cfg.get("max_reproj_px", 25.0)
     w_struct = cfg.get("structure_weight", 40.0)
+    w_chir = cfg.get("chirality_weight", 6.0)
+    w_move = cfg.get("continuity_weight", 250.0)       # coût (px) par mètre de saut
+    v_max = cfg.get("continuity_speed", 1.5)           # m/s tolérés sans coût (médiane du corps)
+    keep = int(cfg.get("hypotheses_kept", 8))
     lo, hi = volume
     T = poses[0]["kp"].shape[0]
     X_all = np.full((T, 133, 3), np.nan)
     chosen_err = np.full(T, np.nan)
-    lh, rh = INDEX["l_hip"], INDEX["r_hip"]
-    ilh, irh = CORE_IDX.index(lh), CORE_IDX.index(rh)
+    hyp = np.array(HYP_IDX)
+    perms = {(u, l): np.array(swap_perm(u, l)) for u in (0, 1) for l in (0, 1)}
 
     # pré-calcul des coordonnées normalisées
     norm = [undistort_normalized(p["kp"], c["K"], c["dist"]) for p, c in zip(poses, cams)]
 
-    def build(per_view, combo, flips):
-        xs = np.full((V, 133, 2), np.nan)
-        ws = np.zeros((V, 133))
+    def build(per_view, combo, bits, idx=None):
+        n = 133 if idx is None else len(idx)
+        xs = np.full((V, n, 2), np.nan)
+        ws = np.zeros((V, n))
         for v in range(V):
             if combo[v] is None:
                 continue
             x, s = per_view[v][combo[v]][:2]
-            if v > 0 and flips[v - 1]:
-                x, s = x[SWAP_LR], s[SWAP_LR]
-            xs[v], ws[v] = x, np.where(s >= thr, score_weight(s, sref), 0.0)
+            p = perms[bits[v]]
+            if idx is not None:
+                p = p[idx]
+            x, s = x[p], s[p]
+            xs[v], ws[v] = x, np.where(s >= thr[p], score_weight(s, sref), 0.0)
         return xs, ws
 
     # 1) toutes les hypothèses de chaque image
-    cands = {}
+    rels = list(itertools.product([0, 1], repeat=V - 1))
+    H = {}            # image -> dict de tableaux (une ligne par hypothèse)
     views_of = {}
     for i in (range(T) if frames is None else frames):
         per_view = []
@@ -154,78 +242,137 @@ def reconstruct(cams, poses, delays, fps, volume, cfg=None, log=print, frames=No
             per_view.append([(norm[v][j, p], sc[p], j, p) for p in people])
         if sum(1 for pv in per_view if pv) < 2:
             continue
-        lst = []
+        rows = dict(base=[], pen=[], X=[], lengths=[], combo=[], bits=[])
         for combo in itertools.product(*[range(len(pv)) if pv else [None] for pv in per_view]):
-            for flips in itertools.product([False, True], repeat=V - 1):
-                xs, ws = build(per_view, combo, flips)
-                X, err = triangulate(xs[:, CORE_IDX], ws[:, CORE_IDX], Rt)
-                e_px = err * fx[:, None]
-                valid = (ws[:, CORE_IDX] > 0) & np.isfinite(e_px)
-                if valid.sum() < 6:
-                    continue
-                med = float(np.median(e_px[valid]))
-                pelvis = np.nanmean(X[[ilh, irh]], 0)
-                pen = 0.0
-                if not np.all(np.isfinite(pelvis)):
-                    pen += 50
-                elif np.any(pelvis < lo) or np.any(pelvis > hi):
-                    pen += 100
-                lst.append(dict(med=med, pen=pen + 0.5 * sum(flips), pelvis=pelvis,
-                                lengths=_segment_lengths(X), combo=combo, flips=flips))
-        if lst:
-            cands[i] = lst
+            tri = {}
+            for r in rels:            # tout le corps inversé ou non, vue par vue (relatif à la vue 0)
+                bits = [(0, 0)] + [(f, f) for f in r]
+                xs, ws = build(per_view, combo, bits, hyp)
+                X, err = triangulate(xs, ws, Rt)
+                e = err * fx[:, None]
+                tri[r] = (X, np.where((ws > 0) & np.isfinite(e), e, np.nan))
+            for ru in rels:           # haut et bas du corps : choix indépendants
+                for rl in rels:
+                    X = np.where(_HYP_LOWER[:, None], tri[rl][0], tri[ru][0])
+                    E = np.where(_HYP_LOWER[None], tri[rl][1], tri[ru][1])[:, :_NCORE]
+                    ok = np.isfinite(E)
+                    if ok.sum() < 6:
+                        continue
+                    med = float(np.median(E[ok]))
+                    if med > max_err_px * 2:
+                        continue
+                    pelvis = np.nanmean(X[[_H["l_hip"], _H["r_hip"]]], 0)
+                    pen = 0.0
+                    if not np.all(np.isfinite(pelvis)):
+                        pen += 50
+                    elif np.any(pelvis < lo) or np.any(pelvis > hi):
+                        pen += 100
+                    pen += 0.25 * (sum(ru) + sum(rl))
+                    L = _segment_lengths(X[:_NCORE])
+                    for au in (0, 1):     # étiquetage absolu : même points 3D, gauche/droite échangés
+                        for al in (0, 1):
+                            rows["base"].append(med)
+                            rows["pen"].append(pen)
+                            rows["X"].append(_relabel(X, au, al))
+                            rows["lengths"].append(L)
+                            rows["combo"].append(combo)
+                            rows["bits"].append([(au, al)] + [(f ^ au, g ^ al) for f, g in zip(ru, rl)])
+        if rows["base"]:
+            Xh = np.array(rows["X"])
+            cu, cl, ct = chirality(Xh)
+            H[i] = dict(base=np.array(rows["base"]), pen=np.array(rows["pen"]), X=Xh,
+                        chir=w_chir * ((1 - cu) + (1 - cl)) / 2 + 2 * w_chir * np.maximum(0.0, -ct),
+                        lengths=np.array(rows["lengths"]), combo=rows["combo"], bits=rows["bits"])
             views_of[i] = per_view
 
-    # 2) longueurs de référence du corps (médianes), puis choix image par image
-    def choose(ref):
-        out, prev_pelvis = {}, None
-        for i in sorted(cands):
-            best = None
-            for c in cands[i]:
-                score = c["med"] + c["pen"]
-                if prev_pelvis is not None and np.all(np.isfinite(c["pelvis"])):
-                    score += 20 * max(0.0, np.linalg.norm(c["pelvis"] - prev_pelvis) - 0.3)
-                if ref is not None:
-                    score += w_struct * _structure_dev(c["lengths"], ref)
-                if best is None or score < best[0]:
-                    best = (score, c)
-            if best is None or best[1]["med"] > max_err_px * 2:
-                continue
-            out[i] = best[1]
-            if np.all(np.isfinite(best[1]["pelvis"])):
-                prev_pelvis = best[1]["pelvis"]
+    # 2) choix sur toute la prise : coût de chaque image + continuité des articulations
+    def unary(h, ref):
+        u = h["base"] + h["pen"] + h["chir"]
+        if ref is not None:
+            u = u + w_struct * _structure_dev(h["lengths"], ref)
+        return u
+
+    # coûts cumulés de chaque image (pour repartir après un trou)
+    _last_D = {}
+
+    def choose_all(ref):
+        _last_D.clear()
+        order = sorted(H)
+        prev, back, kept = None, {}, {}
+        max_gap = max(1, int(0.5 * fps))
+        for i in order:
+            h = H[i]
+            u = unary(h, ref)
+            k = np.argsort(u)[:keep * 4]
+            kept[i] = k
+            Xn = h["X"][k, :_NCORE]
+            if prev is None or i - prev[0] > max_gap:
+                D = u[k] + (0.0 if prev is None else prev[2].min())
+                back[i] = None
+            else:
+                gap = i - prev[0]
+                d = np.linalg.norm(Xn[None] - prev[1][:, None], axis=-1)      # (m, n, articulations)
+                if np.isfinite(d).all():
+                    md = np.median(d, axis=-1)
+                else:
+                    with np.errstate(all="ignore"), warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        md = np.nanmedian(d, axis=-1)
+                    md = np.where(np.isfinite(md), md, 0.0)
+                tot = prev[2][:, None] + w_move * np.maximum(0.0, md - v_max * gap / fps)
+                bp = np.argmin(tot, 0)
+                D = u[k] + tot[bp, np.arange(len(k))]
+                back[i] = (prev[0], bp)
+            _last_D[i] = D
+            prev = (i, Xn, D)
+        out = {}
+        if prev is None:
+            return out
+        idx = len(order) - 1
+        s = int(np.argmin(prev[2]))
+        while idx >= 0:
+            i = order[idx]
+            out[i] = int(kept[i][s])
+            b = back[i]
+            idx -= 1
+            if b is None:
+                if idx >= 0:
+                    s = int(np.argmin(_last_D[order[idx]]))
+            else:
+                s = int(b[1][s])
         return out
 
     def reference(sel):
-        L = np.array([c["lengths"] for c in sel.values()])
+        L = np.array([H[i]["lengths"][k] for i, k in sel.items()])
         if len(L) < 10:
             return None
         ref = np.array([np.nanmedian(L[:, SEG_GROUP == g]) if np.isfinite(L[:, SEG_GROUP == g]).any()
                         else np.nan for g in range(SEG_GROUP.max() + 1)])
         return ref if np.isfinite(ref).sum() >= 3 else None
 
-    sel = choose(None)
+    sel = choose_all(None)
     ref = reference(sel) if w_struct > 0 else None
     if ref is not None:
-        sel = choose(ref)
+        sel = choose_all(ref)
         ref = reference(sel)      # une seconde passe, avec des références plus propres
-        sel = choose(ref) if ref is not None else sel
+        sel = choose_all(ref) if ref is not None else sel
 
     choices = {}
     swaps = 0
     E_all = np.full((T, len(CORE_IDX)), np.nan)   # erreur de reprojection (px) des points du corps
-    for i, c in sel.items():
-        per_view = views_of[i]
-        xs, ws = build(per_view, c["combo"], c["flips"])
-        choices[i] = ([None if k is None else per_view[v][k][2:] for v, k in enumerate(c["combo"])],
-                      c["flips"])
-        swaps += int(any(c["flips"]))
+    for i, k in sorted(sel.items()):
+        h, per_view = H[i], views_of[i]
+        combo, bits = h["combo"][k], h["bits"][k]
+        xs, ws = build(per_view, combo, bits)
+        choices[i] = ([None if c is None else per_view[v][c][2:] for v, c in enumerate(combo)],
+                      [None if c is None else perms[bits[v]] for v, c in enumerate(combo)])
+        swaps += int(any(b != (0, 0) for v, b in enumerate(bits) if combo[v] is not None))
         X, err = triangulate(xs, ws, Rt)
         e_px = np.nanmax(np.where(ws > 0, err * fx[:, None], 0), axis=0)
         E_all[i] = np.where(np.isfinite(X[CORE_IDX, 0]), e_px[CORE_IDX], np.nan)
         X[e_px > max_err_px] = np.nan
         X_all[i] = X
-        chosen_err[i] = c["med"]
+        chosen_err[i] = h["base"][k]
         if frames is None and i % 300 == 0:
             log(f"    triangulation {i}/{T}")
     stats = dict(frames=T, frames_ok=int(np.isfinite(chosen_err).sum()),

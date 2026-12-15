@@ -23,7 +23,7 @@ import numpy as np
 from scipy.sparse import coo_matrix, diags
 from scipy.sparse.linalg import splu
 
-from .skeleton import BODY_IDX, INDEX, LHAND_IDX, RHAND_IDX, SWAP_LR
+from .skeleton import BODY_IDX, INDEX, LHAND_IDX, RHAND_IDX
 from .triangulate import _thresholds, score_reference, score_weight, undistort_normalized
 
 
@@ -113,8 +113,8 @@ def _observations(cams, poses, choices, frames, thr, joints):
                 continue
             jj, p = pk
             xn, sc = norm[v][jj, p], poses[v]["sc"][jj, p]
-            if v > 0 and flips[v - 1]:
-                xn, sc = xn[SWAP_LR], sc[SWAP_LR]
+            if flips[v] is not None:          # gauche/droite remis dans l'ordre choisi
+                xn, sc = xn[flips[v]], sc[flips[v]]
             xn, sc = xn[sel], sc[sel]
             w = score_weight(sc, sref)
             k = np.where(np.isfinite(xn).all(1) & (sc >= thr[sel]) & (w > 0))[0]

@@ -414,6 +414,134 @@ def test_sync_motion(X_gt):
        f"décalage trouvé {d[1] * 1000:.1f} ms (vrai {true_d * 1000:.0f} ms, bip : 0 ms) ; " + (logs[-1].strip() if logs else ""))
 
 
+
+# --------------------------------------------------------------------------- 6c. gauche/droite, toutes vues
+
+def test_lr_robust(X_gt):
+    """Le détecteur 2D inverse gauche et droite : sur la caméra de référence (acteur de profil
+    pour elle), sur les deux caméras à la fois (acteur de dos), ou pour les jambes seules.
+    Le squelette 3D ne doit jamais sortir avec gauche et droite échangés (bassin tourné de
+    180°, genoux à l'envers)."""
+    from mocapcam.skeleton import SWAP_LOWER
+    T = X_gt.shape[0]
+    rng = np.random.default_rng(11)
+    cams = [dict(K=K_TRUE[i], dist=DIST_TRUE[i], R=R, t=t) for i, (R, t) in enumerate(CAMS_TRUE)]
+    mlist = [dict(m, position=[m["position"][0], m["position"][1], 0.01]) for m in pipeline.DEFAULT_STUDIO["markers"]]
+    vol = mk.volume_box(mlist, 0.5, 2.3)
+    q = T // 10
+    scenarios = {
+        "caméra de référence": [(q, 3 * q, [0], SWAP_LR)],
+        "deux caméras": [(4 * q, 6 * q, [0, 1], SWAP_LR)],
+        "jambes seules": [(q, 3 * q, [1], SWAP_LOWER), (6 * q, 8 * q, [0], SWAP_LOWER)],
+        "toute la prise de dos": [(0, T, [0, 1], SWAP_LR)],
+    }
+    msg, good = [], True
+    for label, scn in scenarios.items():
+        poses = []
+        for ci, (R, t) in enumerate(CAMS_TRUE):
+            uv = project(np.nan_to_num(X_gt), R, t, K_TRUE[ci], DIST_TRUE[ci]) + rng.normal(0, 1.5, (T, 133, 2))
+            s = np.where(np.isfinite(X_gt[..., 0]), rng.uniform(0.6, 0.95, (T, 133)), 0.0)
+            for a, b, cs, perm in scn:
+                if ci in cs:
+                    uv[a:b], s[a:b] = uv[a:b][:, perm], s[a:b][:, perm]
+            poses.append(dict(kp=uv[:, None].astype(np.float32), sc=s[:, None].astype(np.float32), width=W, height=H))
+        X, _ = triangulate.reconstruct(cams, poses, [0.0, 0.0], FPS, vol, pipeline.DEFAULT_STUDIO["reconstruction"],
+                                       log=lambda *a: None)
+        bad = 0
+        for a, b in (("l_wrist", "r_wrist"), ("l_ankle", "r_ankle"), ("l_hip", "r_hip")):
+            ia, ib = INDEX[a], INDEX[b]
+            d_ok = np.linalg.norm(X[:, ia] - X_gt[:, ia], axis=1)
+            d_sw = np.linalg.norm(X[:, ia] - X_gt[:, ib], axis=1)
+            bad = max(bad, int((d_sw < d_ok).sum()))
+        cover = np.isfinite(X[:, BODY_IDX, 0]).mean()
+        good &= bad == 0 and cover > 0.95
+        msg.append(f"{label} : {bad} image(s) inversée(s), couverture {cover * 100:.0f} %")
+    ok("gauche/droite inversés par le détecteur (référence, 2 caméras, jambes)", good, " ; ".join(msg))
+
+
+# --------------------------------------------------------------------------- 8b. torsion des os
+
+def test_bone_twist():
+    """Rotation complète des os (torsion autour de l'os comprise), absente des autres tests qui
+    ne regardent que les directions. (a) bras tendus droit devant : le plan du coude n'existe
+    pas, la torsion du haut du bras doit rester stable ; (b) coude plié : elle doit suivre le
+    plan du coude ; (c) pied : rotation complète."""
+    bpy = reset_blender()
+    import importlib
+    import blender_script as mb
+    importlib.reload(mb)
+    from mathutils import Euler
+    P = mb.PREFIX
+    rng = np.random.default_rng(5)
+
+    def run(anim, T, bones):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        gt = mb.create_mixamo_armature(bpy.context, {n: np.full((10, 3), np.nan) for n in JOINT_NAMES}, name="GT")
+        X = np.full((T, 133, 3), np.nan)
+        Rg = {b: [] for b in bones}
+        for f in range(T):
+            for bn, e in anim(2 * math.pi * f / 150.0).items():
+                pb = gt.pose.bones[P + bn]
+                pb.rotation_mode = "QUATERNION"
+                pb.rotation_quaternion = e.to_quaternion()
+            bpy.context.view_layer.update()
+            for n, v in mb.virtual_joints(gt, P, posed=True).items():
+                if n in INDEX:
+                    X[f, INDEX[n]] = v
+            for b in bones:
+                Rg[b].append(np.array((gt.matrix_world @ gt.pose.bones[P + b].matrix).to_3x3().normalized()))
+        Xn = X + rng.normal(0, 0.004, X.shape)               # bruit après reconstruction
+        Jm = {n: Xn[:, i] for i, n in enumerate(JOINT_NAMES)}
+        tgt = mb.create_mixamo_armature(bpy.context, Jm, name="TGT")
+        mb.apply_motion(tgt, Jm, 60.0)
+        Rt = {b: [] for b in bones}
+        for f in range(T):
+            bpy.context.scene.frame_set(1 + f)
+            for b in bones:
+                Rt[b].append(np.array((tgt.matrix_world @ tgt.pose.bones[P + b].matrix).to_3x3().normalized()))
+        return X, {b: np.array(v) for b, v in Rg.items()}, {b: np.array(v) for b, v in Rt.items()}
+
+    # (a) bras tendus devant, presque immobiles
+    def zombie(s):
+        return {f"{side}Arm": Euler((0.1 * math.sin(s), 0, sg * (-1.5708 + 0.08 * math.sin(1.7 * s))))
+                for side, sg in (("Left", 1), ("Right", -1))}
+    _, _, Rt = run(zombie, 200, ["LeftArm", "RightArm"])
+    jump, amp = 0.0, 0.0
+    for b in ("LeftArm", "RightArm"):
+        x, y = Rt[b][:, :, 0], Rt[b][:, :, 1]
+        ang = np.degrees([math.atan2(np.dot(np.cross(x[i - 1], x[i]), y[i]), np.dot(x[i - 1], x[i]))
+                          for i in range(1, len(x))])
+        tw = np.cumsum(ang)
+        jump, amp = max(jump, np.abs(ang).max()), max(amp, tw.max() - tw.min())
+
+    # (b) coude qui plie vers l'avant (0 à 70°) + (c) pied qui tourne avec le bassin
+    def bend(s):
+        a = {"Hips": Euler((0, 0, 0.6 * math.sin(0.3 * s)))}
+        for side, sg in (("Left", 1), ("Right", -1)):
+            a[f"{side}Arm"] = Euler((0.9 * math.sin(s), 0.5 * math.sin(0.6 * s), sg * (-0.3 + 0.9 * math.sin(0.8 * s + 1))))
+            a[f"{side}ForeArm"] = Euler((0, 0.6 * math.sin(1.3 * s), -sg * 1.2 * max(0.0, math.sin(0.45 * s + sg))))
+            a[f"{side}Foot"] = Euler((0.2 * math.sin(s), 0, 0))
+        return a
+    X, Rg, Rt = run(bend, 300, ["LeftArm", "RightArm", "LeftFoot", "RightFoot"])
+
+    def err(b):
+        Rr = np.einsum("tij,tkj->tik", Rt[b], Rg[b])
+        return np.degrees(np.arccos(np.clip((np.trace(Rr, axis1=1, axis2=2) - 1) / 2, -1, 1)))
+    e_arm = []
+    for s, b in (("l", "LeftArm"), ("r", "RightArm")):
+        u = X[:, INDEX[f"{s}_elbow"]] - X[:, INDEX[f"{s}_shoulder"]]
+        v = X[:, INDEX[f"{s}_wrist"]] - X[:, INDEX[f"{s}_elbow"]]
+        bd = np.degrees(np.arccos(np.clip(np.sum(u * v, 1) / np.linalg.norm(u, axis=1) / np.linalg.norm(v, axis=1), -1, 1)))
+        e_arm.append(err(b)[bd > 40])
+    e_arm = np.concatenate(e_arm)
+    e_foot = np.concatenate([err("LeftFoot"), err("RightFoot")])
+    ok("torsion des os (bras tendus devant, coude plié, pied)",
+       jump < 5 and amp < 40 and np.median(e_arm) < 4 and np.median(e_foot) < 4,
+       f"bras tendus devant : torsion du bras {amp:.0f}° d'amplitude, saut max {jump:.1f}°/image ; "
+       f"coude plié > 40° : erreur du bras {np.median(e_arm):.1f}° (95 % < {np.percentile(e_arm, 95):.0f}°) ; "
+       f"pied : {np.median(e_foot):.1f}° (95 % < {np.percentile(e_foot, 95):.0f}°)")
+
+
 # --------------------------------------------------------------------------- 7. export FBX
 
 def test_fbx(path):
@@ -1048,6 +1176,7 @@ if __name__ == "__main__":
     path = test_reconstruction(X_gt)
     test_ultrawide(X_gt)
     test_sync_motion(X_gt)
+    test_lr_robust(X_gt)
     test_imprecise_balls(X_gt)
     test_blender(path, X_gt)
     test_height(path)
@@ -1056,6 +1185,7 @@ if __name__ == "__main__":
     test_transfer(path)
     test_rigs(path)
     test_imported_rigs(path)
+    test_bone_twist()
     n_ok = sum(1 for v in RESULTS.values() if v[0])
     print(f"\n{n_ok}/{len(RESULTS)} tests réussis")
     with open(os.path.join(OUT, "resultats.json"), "w", encoding="utf-8") as f:

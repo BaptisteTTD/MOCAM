@@ -60,11 +60,19 @@ def refine(cams, raw, names, cam_fps, fps, delays, T, volume, rcfg, log=print, s
             if a > 0:
                 d1 = float(np.clip(-b / (2 * a), fine[i - 1], fine[i + 1]))
         c1 = cost(d1)
-        if c1 < c0 - 0.2 and abs(d1 - d0) < search_s - 0.01:
+        # le décalage n'est changé que si le gain est net (acteur qui bouge peu : courbe plate,
+        # son minimum n'est que du bruit) et si aucun autre creux, loin de là, ne fait presque
+        # aussi bien (mouvement répétitif : plusieurs décalages possibles)
+        pad = np.concatenate([[np.inf], cs, [np.inf]])
+        dips = (cs <= pad[:-2]) & (cs <= pad[2:]) & (np.abs(grid - d1) > 0.1)
+        rival = float(cs[dips].min()) if dips.any() else np.inf
+        gain = c0 - c1
+        clear = rival - c1 > max(0.3, 0.25 * gain)
+        if gain > max(0.3, 0.08 * c0) and clear and abs(d1 - d0) < search_s - 0.01:
             log(f"  synchro fine par le mouvement : {names[k]} {(d1 - d0) * 1000:+.0f} ms par rapport au bip "
                 f"(erreur moyenne {c0:.1f} -> {c1:.1f} px)")
             delays[k] = float(d1)
-        elif abs(d1 - d0) >= search_s - 0.01:
+        elif abs(d1 - d0) >= search_s - 0.01 or (gain > max(0.3, 0.08 * c0) and not clear):
             log(f"  synchro fine par le mouvement : {names[k]} sans minimum net, décalage du bip conservé")
         else:
             log(f"  synchro fine par le mouvement : {names[k]} déjà bonne ({(d1 - d0) * 1000:+.0f} ms)")

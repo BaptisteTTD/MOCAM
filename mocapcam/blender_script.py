@@ -151,6 +151,44 @@ def derive(J):
     return J
 
 
+def swing(r0, a0, a):
+    """r0 tourné par la rotation la plus courte qui amène la direction a0 sur a (aucune
+    torsion autour de l'axe). Défini partout sauf pour a exactement opposé à a0."""
+    a0, a = nrm(a0), nrm(a)
+    v = np.cross(a0, a)
+    c = dot(a0, a)
+    return r0 * c + np.cross(v, r0) + v * dot(v, r0) / np.maximum(1.0 + c, 1e-6)
+
+
+def _smoothstep(x, lo, hi):
+    t = np.clip((x - lo) / (hi - lo), 0.0, 1.0)
+    return t * t * (3 - 2 * t)
+
+
+def arm_twist_ref(J, s):
+    """Référence de torsion du haut du bras.
+
+    Coude plié : le plan épaule-coude-poignet (le coude est une charnière, il plie vers l'avant).
+    Bras tendu, ce plan n'existe plus (le bruit des points le ferait tourner au hasard) : on
+    prend la torsion d'une rotation sans torsion depuis le bras à l'horizontale sur le côté
+    (T-pose), relativement au buste. Elle n'est indéfinie que pour un bras qui traverserait le
+    torse, et non plus pour un bras tendu droit devant comme avant. Passage progressif de l'une
+    à l'autre entre 8 et 35° de flexion du coude."""
+    sg = 1.0 if s == "l" else -1.0
+    a = nrm(J[f"{s}_elbow"] - J[f"{s}_shoulder"])
+    f = nrm(J[f"{s}_wrist"] - J[f"{s}_elbow"])
+    out = sg * nrm(J["lat_sh"])                       # bras en T-pose, vers l'extérieur
+    fwd = nrm(J["fwd_t"])
+    r0 = nrm(np.cross(out, fwd))                      # plan du coude plié vers l'avant, en T-pose
+    fb = nrm(swing(r0, out, a))
+    bn = np.cross(a, f)                               # longueur = sinus de la flexion du coude
+    sb = np.linalg.norm(np.nan_to_num(bn), axis=-1, keepdims=True)
+    w = _smoothstep(sb, math.sin(math.radians(8)), math.sin(math.radians(35)))
+    w = np.where(np.isfinite(bn).all(-1, keepdims=True), w, 0.0)
+    bn = np.where(sb > 1e-9, np.nan_to_num(bn) / np.maximum(sb, 1e-9), 0.0)
+    return np.where(np.isfinite(fb), (1 - w) * fb, 0.0) + w * bn
+
+
 def bone_specs():
     """os Mixamo -> (fonction direction, fonction référence de torsion)."""
     S = {
@@ -164,10 +202,8 @@ def bone_specs():
     for s, side, h in (("l", "Left", "lh"), ("r", "Right", "rh")):
         S[f"{side}Shoulder"] = (lambda J, s=s: J[f"{s}_shoulder"] - J["mid_sh"],
                                 lambda J: J["up_t"])
-        S[f"{side}Arm"] = (
-            lambda J, s=s: J[f"{s}_elbow"] - J[f"{s}_shoulder"],
-            lambda J, s=s: np.cross(J[f"{s}_elbow"] - J[f"{s}_shoulder"],
-                                    nrm(J[f"{s}_wrist"] - J[f"{s}_elbow"]) + 0.3 * nrm(J["fwd_t"])))
+        S[f"{side}Arm"] = (lambda J, s=s: J[f"{s}_elbow"] - J[f"{s}_shoulder"],
+                           lambda J, s=s: arm_twist_ref(J, s))
         S[f"{side}ForeArm"] = (lambda J, s=s: J[f"{s}_wrist"] - J[f"{s}_elbow"],
                                lambda J, h=h: J[f"{h}_5"] - J[f"{h}_17"])
         S[f"{side}Hand"] = (lambda J, h=h: J[f"{h}_9"] - J[f"{h}_0"],
@@ -190,8 +226,11 @@ def bone_specs():
                                     - nrm(nrm(J[f"{s}_toes"] - J[f"{s}_heel"]) + 0.3 * nrm(J["fwd_t"]))))
         S[f"{side}Leg"] = (lambda J, s=s: J[f"{s}_ankle"] - J[f"{s}_knee"],
                            lambda J, s=s: nrm(J[f"{s}_toes"] - J[f"{s}_heel"]) + 0.3 * nrm(J["fwd_t"]))
+        # côté du pied : ligne des orteils, plus la normale au plan tibia-pied (moins bruitée ;
+        # nulle sur la pointe des pieds, où la ligne des orteils prend le relais)
         S[f"{side}Foot"] = (lambda J, s=s: J[f"{s}_toes"] - J[f"{s}_ankle"],
-                            lambda J, s=s: J[f"{s}_foot_lat"] + 0.5 * nrm(J["lat_hip"]))
+                            lambda J, s=s: nrm(J[f"{s}_foot_lat"])
+                            + np.cross(nrm(J[f"{s}_knee"] - J[f"{s}_ankle"]), nrm(J[f"{s}_toes"] - J[f"{s}_ankle"])))
     return S
 
 
