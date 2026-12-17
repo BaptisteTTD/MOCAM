@@ -189,6 +189,79 @@ def arm_twist_ref(J, s):
     return np.where(np.isfinite(fb), (1 - w) * fb, 0.0) + w * bn
 
 
+def stable_arm_twist(J, s, fps, cutoff=2.0):
+    """Torsion du haut du bras, lissée. Le plan épaule-coude-poignet la donne bien quand le coude est
+    plié vers 90 degrés, mais plus du tout quand il est tendu ou replié à fond : quelques millimètres de bruit
+    font alors tourner le bras sur lui-même. Chaque image compte donc selon la netteté de ce plan,
+    et les images douteuses suivent leurs voisines."""
+    sg = 1.0 if s == "l" else -1.0
+    a = nrm(J[f"{s}_elbow"] - J[f"{s}_shoulder"])
+    f = nrm(J[f"{s}_wrist"] - J[f"{s}_elbow"])
+    out = sg * nrm(J["lat_sh"])
+    fb = nrm(swing(nrm(np.cross(out, nrm(J["fwd_t"]))), out, a))
+    ok = np.isfinite(fb).all(1) & np.isfinite(a).all(1)
+    if ok.sum() < 8 or len(a) < 8:
+        return arm_twist_ref(J, s)
+    idx = np.where(ok)[0]
+    t = np.arange(len(a))
+    a = nrm(np.stack([np.interp(t, idx, a[idx, k]) for k in range(3)], 1))
+    bn = np.nan_to_num(np.cross(a, f))
+    sb = np.linalg.norm(bn, axis=1)                       # sinus de la flexion du coude
+    c = np.sum(a * np.nan_to_num(f), 1)
+    conf = _smoothstep(sb, 0.15, 0.7)
+    conf = np.where(c < 0, conf * _smoothstep(sb, 0.35, 0.75), conf) * ok      # coude replié à fond
+    # angle mesuré dans un repère qui suit l'os sans tourner autour de lui : défini partout
+    p = _transport(a)
+    q = np.cross(a, p)
+    ang = lambda v: np.arctan2(np.sum(np.nan_to_num(v) * q, 1), np.sum(np.nan_to_num(v) * p, 1))
+    out_dot = np.sum(np.nan_to_num(out) * a, 1)           # -1 : bras à travers le buste, fb indéfini
+    th, th0, sane = ang(bn), ang(fb), _smoothstep(out_dot, -0.8, -0.2) * ok
+    # un coude ne plie pas à l'envers : plan retourné par rapport au bras neutre = bruit
+    conf = conf * np.where((np.cos(th - th0) < -0.5) & (sane > 0.5) & (sb < 0.7), 0.05, 1.0)
+    return _smooth_twist(p, q, th, conf, th0, 0.01 * sane, fps, cutoff)
+
+
+def _transport(a):
+    """Vecteur (T,3) perpendiculaire à l'axe a, porté d'une image à la suivante sans torsion."""
+    p = np.empty_like(a)
+    seed = np.cross(a[0], [0.0, 0.0, 1.0])
+    if np.linalg.norm(seed) < 1e-3:
+        seed = np.cross(a[0], [1.0, 0.0, 0.0])
+    p[0] = seed / np.linalg.norm(seed)
+    for i in range(1, len(a)):
+        q = swing(p[i - 1], a[i - 1], a[i])
+        q = q - a[i] * np.dot(q, a[i])
+        p[i] = q / np.linalg.norm(q)
+    return p
+
+
+def _smooth_twist(p, q, th, conf, th0, w0, fps, cutoff):
+    """Angle de torsion lissé : les images sûres (conf) commandent, les autres suivent leurs voisines,
+    avec un léger rappel (w0) vers l'angle neutre th0. Renvoie la direction de référence (T,3)."""
+    T = len(th)
+    if (conf > 0.3).sum() < 2:
+        conf = conf + 0.02
+    # tendance lente à la majorité (en vecteurs : une image retournée de 180 degrés pèse peu et ne peut
+    # pas lancer l'angle dans un tour complet) ; les angles sont ensuite pris autour d'elle
+    lam = 0.5 * (fps / (2 * np.pi * 1.0)) ** 4
+    w = conf.copy()
+    vec = lambda x: np.stack([np.cos(x), np.sin(x)], 1)
+    for _ in range(5):
+        v = _solve_smooth((w + w0 + 1e-4)[:, None, None] * np.eye(2), w[:, None] * vec(th) + w0[:, None] * vec(th0), lam)
+        v = v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
+        w = conf / (1 + (np.arccos(np.clip(np.sum(v * vec(th), 1), -1, 1)) / 0.9) ** 4)
+    near = np.unwrap(np.arctan2(v[:, 1], v[:, 0]))
+    conf = np.where(np.sum(v * vec(th), 1) < -0.3, 0.0, conf)
+    wrap = lambda x: near + (x - near + np.pi) % (2 * np.pi) - np.pi
+    th, th0 = wrap(th), wrap(th0)
+    lam = 0.5 * (fps / (2 * np.pi * cutoff)) ** 4
+    w = conf.copy()
+    for _ in range(5):
+        z = _solve_smooth((w + w0 + 1e-4)[:, None, None], (w * th + w0 * th0 + 1e-4 * near)[:, None], lam)[:, 0]
+        w = conf / (1 + (np.degrees(np.abs(z - th)) / 35.0) ** 4)
+    return np.cos(z)[:, None] * p + np.sin(z)[:, None] * q
+
+
 def bone_specs():
     """os Mixamo -> (fonction direction, fonction référence de torsion)."""
     S = {
@@ -652,7 +725,9 @@ def apply_motion(obj, J_mocap, fps, start_frame=1, root_mode="RELATIVE", action_
                     # que la direction de l'os, qui vient du coude et du poignet (fiables)
                     if short.endswith("Hand"):
                         dm = smooth_vectors(dm, fps, cutoff=5.0, keep_norm=True)
-                    rm = stable_twist(dm, rm, fps)
+                    rm = stable_twist(dm, rm, fps, weighted=True)
+                elif clean and short in ("LeftArm", "RightArm"):
+                    rm = stable_arm_twist(Jm, "l" if short[0] == "L" else "r", fps)
                 elif clean and short in LEG_TWIST:
                     # torsion des jambes et des pieds : lissée autour de l'os (petites rotations)
                     rm = stable_twist(dm, rm, fps, cutoff=4.0, spike_deg=25.0, win=11)
@@ -883,7 +958,7 @@ def smooth_vectors(v, fps, cutoff=3.0, spike_deg=25.0, win=9, keep_norm=False):
     return uf
 
 
-def stable_twist(dm, rm, fps, cutoff=2.5, spike_deg=35.0, win=15):
+def stable_twist(dm, rm, fps, cutoff=2.5, spike_deg=35.0, win=15, weighted=False):
     """Référence de torsion lissée *autour de l'os*. On suit l'axe de l'os avec un repère
     transporté sans torsion (rotation minimale d'une image à l'autre), on mesure l'angle de la
     référence brute (ligne des jointures de la main) dans ce repère, et c'est cet angle qui est
@@ -921,6 +996,11 @@ def stable_twist(dm, rm, fps, cutoff=2.5, spike_deg=35.0, win=15):
     if ok.sum() < 2:
         return rm
     g = np.where(ok)[0]
+    if weighted:
+        # ligne des jointures presque dans l'axe de l'os (main pliée) : angle très bruité, peu compté
+        rel = np.where(ok, kn / max(float(np.median(kn[g])), 1e-9), 0.0)
+        a0 = np.arctan2(np.sum(w * np.nan_to_num(k), 1), np.sum(p * np.nan_to_num(k), 1))
+        return _smooth_twist(p, w, a0, _smoothstep(rel, 0.25, 0.9), a0, np.zeros(T), fps, cutoff)
     th = np.unwrap(np.arctan2(np.sum(w[g] * k[g], 1), np.sum(p[g] * k[g], 1)))
     th = np.interp(t, g, th)
     pad = win // 2
@@ -1164,6 +1244,402 @@ def transfer_motion(context, src, dst, root_mode="RELATIVE", start_frame=None, a
         old = set_scene_fps(context.scene, src_fps)
         rep.update(fps=src_fps, fps_was=old)
     return rep
+
+
+# --------------------------------------------------------------------------- bras dans le corps
+
+def _rotvec(w):
+    """(T,3) vecteurs rotation -> (T,3,3)."""
+    a = np.linalg.norm(w, axis=-1)
+    k = w / np.maximum(a, 1e-12)[:, None]
+    K = np.zeros((len(w), 3, 3))
+    K[:, 0, 1], K[:, 0, 2], K[:, 1, 2] = -k[:, 2], k[:, 1], -k[:, 0]
+    K[:, 1, 0], K[:, 2, 0], K[:, 2, 1] = k[:, 2], -k[:, 1], k[:, 0]
+    return np.eye(3) + np.sin(a)[:, None, None] * K + (1 - np.cos(a))[:, None, None] * (K @ K)
+
+
+def _skew(v):
+    K = np.zeros(v.shape[:-1] + (3, 3))
+    K[..., 0, 1], K[..., 0, 2], K[..., 1, 2] = -v[..., 2], v[..., 1], -v[..., 0]
+    K[..., 1, 0], K[..., 2, 0], K[..., 2, 1] = v[..., 2], -v[..., 1], v[..., 0]
+    return K
+
+
+def _solve_smooth(H, g, lam):
+    """Résout (diag(H) + lam * D2'D2) x = g ; D2 = accélération. H (T,n,n), g (T,n).
+    Système bloc-pentadiagonal, ramené à un bloc-tridiagonal en groupant les images par deux."""
+    T, n = g.shape
+    if T < 3:
+        return np.linalg.solve(H, g[..., None])[..., 0]
+    d0, d1, d2 = np.zeros(T), np.zeros(T), np.zeros(T)
+    d0[:-2] += 1
+    d0[1:-1] += 4
+    d0[2:] += 1
+    d1[:-2] -= 2
+    d1[1:-1] -= 2
+    d2[:-2] += 1
+    N = (T + 1) // 2
+    I = np.eye(n)
+    A = np.zeros((N, 2 * n, 2 * n))
+    C = np.zeros((N, 2 * n, 2 * n))             # couplage bloc k -> k + 1
+    b = np.zeros((N, 2 * n))
+    for t in range(T):
+        k, s = t // 2, (t % 2) * n
+        A[k, s:s + n, s:s + n] += H[t] + lam * d0[t] * I
+        b[k, s:s + n] = g[t]
+        for off, v in ((1, d1[t]), (2, d2[t])):
+            u = t + off
+            if u < T and v:
+                k2, s2 = u // 2, (u % 2) * n
+                if k2 == k:
+                    A[k, s:s + n, s2:s2 + n] += lam * v * I
+                    A[k, s2:s2 + n, s:s + n] += lam * v * I
+                else:
+                    C[k, s:s + n, s2:s2 + n] += lam * v * I
+    if T % 2:
+        A[-1, n:, n:] = I
+    for k in range(1, N):
+        m = np.linalg.solve(A[k - 1], C[k - 1]).T
+        A[k] -= m @ C[k - 1]
+        b[k] -= m @ b[k - 1]
+    x = np.zeros((N, 2 * n))
+    x[-1] = np.linalg.solve(A[-1], b[-1])
+    for k in range(N - 2, -1, -1):
+        x[k] = np.linalg.solve(A[k], b[k] - C[k] @ x[k + 1])
+    return x.reshape(-1, n)[:T]
+
+
+def _skin_data(obj, meshes, max_tris=20000):
+    """Sommets (repère de l'armature), triangles et poids des maillages déformés par obj."""
+    names = [b.name for b in obj.data.bones]
+    ids = {n: i for i, n in enumerate(names)}
+    inv = np.linalg.inv(np_mat(obj.matrix_world))
+    V, F, W, off = [], [], [], 0
+    for o in meshes:
+        if not any(md.type == "ARMATURE" and md.object == obj for md in o.modifiers):
+            continue
+        me, tmp = o.data, None
+        me.calc_loop_triangles()
+        if len(me.loop_triangles) > max_tris:     # personnage très détaillé : copie allégée
+            tmp = o.copy()
+            tmp.data = o.data.copy()
+            tmp.modifiers.clear()
+            if tmp.data.shape_keys:
+                tmp.shape_key_clear()
+            bpy.context.scene.collection.objects.link(tmp)
+            tmp.modifiers.new("d", "DECIMATE").ratio = max_tris / len(me.loop_triangles)
+            me = bpy.data.meshes.new_from_object(tmp.evaluated_get(bpy.context.evaluated_depsgraph_get()),
+                                                 preserve_all_data_layers=True,
+                                                 depsgraph=bpy.context.evaluated_depsgraph_get())
+            me.calc_loop_triangles()
+        n = len(me.vertices)
+        co = np.empty(3 * n)
+        me.vertices.foreach_get("co", co)
+        M = inv @ np_mat(o.matrix_world)
+        tri = np.empty(3 * len(me.loop_triangles), int)
+        me.loop_triangles.foreach_get("vertices", tri)
+        tri = tri.reshape(-1, 3)
+        if np.linalg.det(M[:3, :3]) < 0:
+            tri = tri[:, ::-1]
+        w = np.zeros((n, len(names)))
+        gid = {g.index: ids[g.name] for g in o.vertex_groups if g.name in ids}
+        for v in me.vertices:
+            for g in v.groups:
+                if g.group in gid:
+                    w[v.index, gid[g.group]] += g.weight
+        V.append(co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3])
+        F.append(tri + off)
+        W.append(w)
+        off += n
+        if tmp is not None:
+            d = tmp.data
+            bpy.data.objects.remove(tmp, do_unlink=True)
+            bpy.data.meshes.remove(d)
+            bpy.data.meshes.remove(me)
+    if not V:
+        return None
+    V, F, W = np.concatenate(V), np.concatenate(F), np.concatenate(W)
+    s = W.sum(1, keepdims=True)
+    return names, V, F, np.where(s > 1e-6, W / np.maximum(s, 1e-6), 0.0)
+
+
+def _spread(P, n):
+    """Indices de n points bien répartis sur la surface (points les plus éloignés)."""
+    if len(P) <= n:
+        return np.arange(len(P))
+    out = [0]
+    d = np.linalg.norm(P - P[0], axis=1)
+    for _ in range(n - 1):
+        k = int(np.argmax(d))
+        out.append(k)
+        d = np.minimum(d, np.linalg.norm(P - P[k], axis=1))
+    return np.array(out)
+
+
+_RAYS = [Vector(v).normalized() for v in
+         [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+         + [(1, 0.1, 0.1), (-1, 0.1, 0.1), (0.1, 1, 0.1), (0.1, -1, 0.1), (0.1, 0.1, 1), (0.1, 0.1, -1)]]
+
+
+def _inside(tree, p, reach, U=1.0):
+    """(profondeur, normale) d'un point sous la surface ; profondeur négative dehors ; None si loin.
+    Un personnage est souvent fait de pièces ouvertes (armure, genou, vêtements) : la face la plus
+    proche peut être vue par l'arrière sans que le point soit dans le corps. On vérifie donc en
+    regardant autour du point : dedans, on voit l'envers des faces dans presque toutes les directions."""
+    co, no, _, dist = tree.find_nearest(p, reach)
+    if co is None:
+        return None
+    d = (p[0] - co[0]) * no[0] + (p[1] - co[1]) * no[1] + (p[2] - co[2]) * no[2]
+    if d >= 0:
+        return -dist, no
+    if d > -0.4 * dist or dist > 0.2 * U:           # au-delà d'un bord, ou plus profond qu'un corps
+        return None
+    if dist > 0.008 * U:
+        p = Vector(p)
+        back = 0
+        for r in _RAYS:
+            hit, n, _, _ = tree.ray_cast(p, r)
+            back += hit is not None and n.dot(r) > 0
+        if back < 10:
+            return None
+    return dist, no
+
+
+def fix_arm_collisions(context, obj, meshes, iterations=8, margin=0.002, max_deg=40.0):
+    """Écarte les bras, avant-bras et mains qui entrent dans le corps du personnage (buste, bassin,
+    cuisses, tête). L'acteur et le personnage n'ont pas la même corpulence : un bras plaqué contre
+    l'acteur peut finir dans le ventre du personnage.
+
+    Le test se fait sur le maillage du personnage. La correction (rotation de l'épaule, et du coude
+    dans son sens de pliage) est la plus petite qui ramène le bras à la surface ; elle est cherchée
+    sur toute la prise à la fois en pénalisant ses accélérations, donc sans à-coups. Le reste de
+    l'animation n'est pas touché."""
+    from mathutils.bvhtree import BVHTree
+    act = obj.animation_data.action
+    bmap = bone_map(obj)
+    if any(f"{s}{b}" not in bmap for s in ("Left", "Right") for b in ("Arm", "ForeArm")):
+        return None
+    skin = _skin_data(obj, meshes)
+    if skin is None:
+        return None
+    names, V, F, W = skin
+    ids = {n: i for i, n in enumerate(names)}
+    bones = obj.data.bones
+    head = {n: np.array(bones[n].head_local) for n in names}
+    leg = np.linalg.norm(head[bmap["LeftUpLeg"]] - head[bmap["LeftLeg"]])
+    U = leg / 0.43                                  # 1 « mètre » à l'échelle d'un humain
+    below = lambda n: [ids[n]] + [ids[c.name] for c in bones[n].children_recursive]
+    arm_w = sum(W[:, below(bmap[f"{s}Arm"])].sum(1) for s in ("Left", "Right"))
+    body = F[(arm_w[F] < 0.3).all(1)]
+    used, inv = np.unique(body, return_inverse=True)
+    body = inv.reshape(-1, 3)
+    if len(body) < 20:
+        return None
+
+    # pose de chaque os, image par image (espace armature)
+    sc = context.scene
+    f0, f1 = (int(round(v)) for v in act.frame_range)
+    T = f1 - f0 + 1
+    rest_inv = np.stack([np.linalg.inv(np_mat(bones[n].matrix_local)) for n in names])
+    A = np.empty((T, len(names), 4, 4))             # repos -> pose
+    back = sc.frame_current
+    hidden = [(m, m.hide_viewport) for m in meshes]
+    for m in meshes:
+        m.hide_viewport = True                      # pas de déformation à calculer : plus rapide
+    for t in range(T):
+        sc.frame_set(f0 + t)
+        for i, n in enumerate(names):
+            A[t, i] = np_mat(obj.pose.bones[n].matrix)
+    sc.frame_set(back)
+    for m, h in hidden:
+        m.hide_viewport = h
+    posed = A.copy()
+    A = A @ rest_inv
+    Vh = np.c_[V, np.ones(len(V))]
+    fps = anim_fps(obj) or scene_fps(sc)
+
+    Vb, Wb = Vh[used], W[used]
+    bid = np.where(Wb.max(0) > 0)[0]
+    Wb = Wb[:, bid]
+    tris = body.tolist()
+
+    def body_tree(t):
+        P = np.einsum("vb,bij,vj->vi", Wb, A[t, bid, :3], Vb, optimize=True)
+        return BVHTree.FromPolygons(P.tolist(), tris, all_triangles=True)
+
+    arms = {}
+    for s in ("Left", "Right"):
+        bu, bf = bmap[f"{s}Arm"], bmap[f"{s}ForeArm"]
+        fore = below(bf)
+        upper = [i for i in below(bu) if i not in fore]
+        wu, wf = W[:, upper].sum(1), W[:, fore].sum(1)
+        ab = head[bf] - head[bu]
+        along = (V - head[bu]) @ ab / max(ab @ ab, 1e-12)
+        # le haut du bras touche toujours l'aisselle : seul ce qui est plus bas est contrôlé
+        ok = np.where((wu + wf > 0.95) & ((wf > 0.5) | (along > 0.6)))[0]
+        if len(ok) < 5:
+            continue
+        ok = ok[_spread(V[ok], 260)]
+        nm = (wu + wf)[ok][:, None]
+        PU = np.einsum("vb,tbij,vj->tvi", W[np.ix_(ok, upper)] / nm, A[:, upper, :3], Vh[ok], optimize=True)
+        PF = np.einsum("vb,tbij,vj->tvi", W[np.ix_(ok, fore)] / nm, A[:, fore, :3], Vh[ok], optimize=True)
+        S, E = posed[:, ids[bu], :3, 3], posed[:, ids[bf], :3, 3]
+        hb = bmap.get(f"{s}Hand")
+        H = posed[:, ids[hb], :3, 3] if hb else np.array([np.array(obj.pose.bones[bf].tail)] * T)
+        a, f = nrm(E - S), nrm(H - E)
+        ax = np.cross(a, f)
+        flex = np.linalg.norm(ax, axis=1)
+        hinge = ax / np.maximum(flex, 1e-9)[:, None]
+        # coude : libre autour de sa charnière (s'il est plié), très raide autrement
+        soft = np.clip((flex - 0.15) / 0.3, 0, 1)[:, None, None] * hinge[:, :, None] * hinge[:, None, :]
+        arms[s] = dict(bu=bu, bf=bf, PU=PU, PF=PF, wf=(wf[ok] / nm[:, 0])[:, None], S=S, E=E,
+                       R=np.eye(3) - 0.95 * soft)
+    if not arms:
+        return None
+
+    def place(a, x, t=slice(None)):
+        """Points du bras corrigé : coude d'abord (autour du coude d'origine), puis épaule."""
+        Df, Da = _rotvec(x[:, 3:]), _rotvec(x[:, :3])
+        S, E = a["S"][t][:, None], a["E"][t][:, None]
+        wf = a["wf"]
+        pf = np.einsum("tij,tvj->tvi", Df, a["PF"][t] - wf * E) + wf * E
+        return np.einsum("tij,tvj->tvi", Da, a["PU"][t] + pf - S) + S
+
+    # mains proches l'une de l'autre (jointes, croisées) : elles doivent le rester
+    order = list(arms)
+    n = 6 * len(order)
+    pair = None
+    if len(order) == 2 and all(f"{s}Hand" in bmap for s in order):
+        h0 = [posed[:, ids[bmap[f"{s}HandMiddle1"] if f"{s}HandMiddle1" in bmap else bmap[f"{s}Hand"]], :3, 3]
+              for s in order]
+        gap = np.linalg.norm(h0[1] - h0[0], axis=1) / U
+        pair = (h0, 6.0 * (1 - _smoothstep(gap, 0.12, 0.25)))
+
+    lam_r, lam_s = 0.01, (fps / 30.0) ** 4          # rappel vers l'original, fluidité
+    Reg = np.zeros((T, n, n))
+    for k, s in enumerate(order):
+        o = 6 * k
+        Reg[:, o:o + 3, o:o + 3] = np.eye(3) * lam_r
+        Reg[:, o + 3:o + 6, o + 3:o + 6] = arms[s]["R"] * lam_r * 40 + np.eye(3) * lam_r * 1.5
+    X = np.zeros((T, n))
+    reach, mg, lim = 0.30 * U, margin * U, math.radians(max_deg)
+    active = np.arange(T)
+    stats = dict(before=0, after=0, depth_before_cm=0.0, depth_after_cm=0.0)
+    best = None
+    for it in range(iterations + 1):
+        cons = {}                                   # image -> [(colonnes, J, c)] : J x >= c
+        deep, near = np.zeros(T), np.zeros(T, bool)
+        Q = {s: place(arms[s], X[:, 6 * k:6 * k + 6]) for k, s in enumerate(order)}
+        for t in active:
+            tree = body_tree(t)
+            for k, s in enumerate(order):
+                a, P = arms[s], Q[s][t]
+                hits = []
+                for i, p in enumerate(P.tolist()):
+                    r = _inside(tree, p, reach, U)
+                    if r is None:
+                        continue
+                    if r[0] > -0.08 * U:
+                        near[t] = True
+                    if r[0] > -0.04 * U:            # dedans, ou assez près pour risquer d'entrer
+                        hits.append((i, r[0], r[1]))
+                        deep[t] = max(deep[t], r[0])
+                if not hits or it == iterations:
+                    continue
+                idx = np.array([h[0] for h in hits])
+                d = np.array([h[1] + mg for h in hits]) / U
+                nn = np.array([tuple(h[2]) for h in hits])
+                x = X[t, 6 * k:6 * k + 6]
+                Da = _rotvec(x[None, :3])[0]
+                el = a["S"][t] + Da @ (a["E"][t] - a["S"][t])
+                # dp = wa x (p - S) + wf x (p - coude)  =>  n . dp = wa . ((p - S) x n) + ...
+                Ja = np.cross((P[idx] - a["S"][t]) / U, nn)
+                Jf = np.cross((P[idx] - el) / U, nn) @ Da * a["wf"][idx]
+                J = np.c_[Ja, Jf]
+                # très profond : la face la plus proche n'indique plus le bon côté, poids réduit
+                w = np.where(d > 0.10, 0.2, 1.0) * (0.15 + 0.85 * a["wf"][idx, 0])
+                cons.setdefault(t, []).append((6 * k, J, np.minimum(d, 0.10) + J @ x, w))
+        score = float(np.sum(np.maximum(deep / U - 0.003, 0)))
+        if it == 0:
+            active = np.where(near)[0]
+            stats["before"], stats["depth_before_cm"] = int((deep > 0.005 * U).sum()), float(deep.max() / U * 100)
+        if best is None or score < best[0]:
+            best = (score, X.copy(), int((deep > 0.005 * U).sum()), float(deep.max() / U * 100))
+        if it == iterations or score < 1e-6 or not len(active):
+            break
+        base_H, base_g = Reg.copy(), np.zeros((T, n))
+        # limite douce : au-delà de max_deg, le rappel vers l'original devient raide
+        for k in range(0, n, 3):
+            an = np.linalg.norm(X[:, k:k + 3], axis=1)
+            base_H[:, k:k + 3, k:k + 3] += (np.maximum(an / lim - 0.5, 0) ** 2 * 6.0)[:, None, None] * np.eye(3)
+        if pair is not None:
+            # déplacement de chaque main ~ wa x (h - S) + wf x (h - coude), autour de la solution nulle
+            JJ = []
+            for k, s in enumerate(order):
+                a, h = arms[s], pair[0][k]
+                JJ.append(np.concatenate([-_skew((h - a["S"]) / U), -_skew((h - a["E"]) / U)], axis=2))
+            JJ = np.concatenate([-JJ[0], JJ[1]], axis=2)
+            base_H += pair[1][:, None, None] * np.einsum("tij,tik->tjk", JJ, JJ)
+        x = X
+        for _ in range(5):                          # contraintes à sens unique
+            HH, gg = base_H.copy(), base_g.copy()
+            for t, lst in cons.items():
+                for o, J, c, w in lst:
+                    on = J @ x[t, o:o + 6] < c + 1e-4
+                    if on.any():
+                        w1 = w[on] * 60.0 / max(8, on.sum())
+                        HH[t, o:o + 6, o:o + 6] += J[on].T @ (w1[:, None] * J[on])
+                        gg[t, o:o + 6] += J[on].T @ (w1 * c[on])
+            x = _solve_smooth(HH, gg, lam_s)
+        X = X + (x - X) * (1.0 if it < 3 else 0.6)
+    sol = {s: best[1][:, 6 * k:6 * k + 6] for k, s in enumerate(order)}
+    stats["after"], stats["depth_after_cm"] = best[2:]
+    stats["frames"] = T
+    stats["max_correction_deg"] = float(max(np.degrees(np.linalg.norm(x[:, :3], axis=1)).max() for x in sol.values()))
+
+    # écriture : os.q' = os.q . (R^-1 D R), R = rotation posée d'origine de l'os
+    if stats["max_correction_deg"] > 0.05:
+        curves = {}
+        for bag in _fcurve_sets(act):
+            for fc in bag:
+                curves[(fc.data_path, fc.array_index)] = fc
+        for s, a in arms.items():
+            for bone, w in ((a["bu"], sol[s][:, :3]), (a["bf"], sol[s][:, 3:])):
+                R = posed[:, ids[bone], :3, :3]
+                R = R / np.linalg.norm(R, axis=1, keepdims=True)
+                wl = np.einsum("tji,tj->ti", R, w)     # même rotation, vue depuis l'os
+                an = np.linalg.norm(wl, axis=1, keepdims=True)
+                dq = np.c_[np.cos(an / 2), wl * np.where(an > 1e-9, np.sin(an / 2) / np.maximum(an, 1e-9), 0.5)]
+                dp = f'pose.bones["{bone}"].rotation_quaternion'
+                fcs = [curves.get((dp, k)) for k in range(4)]
+                if any(fc is None or len(fc.keyframe_points) != T for fc in fcs):
+                    continue
+                cos = []
+                for fc in fcs:
+                    c = np.empty(2 * T)
+                    fc.keyframe_points.foreach_get("co", c)
+                    cos.append(c)
+                q = np.stack([c[1::2] for c in cos], 1)
+                w0, v0, w1, v1 = q[:, :1], q[:, 1:], dq[:, :1], dq[:, 1:]
+                q2 = np.c_[w0 * w1 - dot(v0, v1), w0 * v1 + w1 * v0 + np.cross(v0, v1)]
+                q2 = continuous_quats(q2)
+                for k, (fc, c) in enumerate(zip(fcs, cos)):
+                    c[1::2] = q2[:, k]
+                    fc.keyframe_points.foreach_set("co", c)
+                    fc.update()
+        sc.frame_set(back)
+    return stats
+
+
+def _fcurve_sets(act):
+    """Courbes d'une action, anciennes (Blender < 4.4) ou en couches."""
+    if getattr(act, "layers", None):
+        for layer in act.layers:
+            for strip in layer.strips:
+                for bag in strip.channelbags:
+                    yield bag.fcurves
+    elif hasattr(act, "fcurves"):
+        yield act.fcurves
 
 
 # --------------------------------------------------------------------------- export FBX
@@ -1411,6 +1887,10 @@ def retarget_file(anim_path, char_path, out_fbx, root_mode="RELATIVE", glb_path=
     rep = transfer_motion(context, src, dst, root_mode, action_name=take)
     for o in [src] + list(src.children_recursive):
         bpy.data.objects.remove(o, do_unlink=True)
+    try:                # bras du personnage qui entrent dans son corps
+        rep["collisions"] = fix_arm_collisions(context, dst, meshes)
+    except Exception as e:  # noqa: BLE001 - l'animation reste utilisable sans cette étape
+        rep["collisions"] = {"error": f"{type(e).__name__}: {e}"}
     act = dst.animation_data.action
     sc = context.scene
     sc.frame_start, sc.frame_end = (int(round(v)) for v in act.frame_range)

@@ -386,6 +386,111 @@ def reconstruct(cams, poses, delays, fps, volume, cfg=None, log=print, frames=No
     return X_all, stats
 
 
+# ----------------------------------------------------------------------------- membres cachés
+
+def clean_detections(poses, fps, half_s=0.12):
+    """Erreurs isolées du détecteur, corrigées dans chaque vidéo avant toute interpolation (sinon une
+    seule image fausse se mélange à ses voisines et entraîne l'échange des deux bras en 3D) :
+    * gauche et droite permutés pendant une ou quelques images, pour tout le corps ou pour une seule
+      paire (épaules croisées en X alors que les coudes sont justes) : remis dans l'ordre ;
+    * point qui saute loin de sa trajectoire puis revient : ignoré sur cette image.
+    Un vrai croisement de membres est progressif : il n'est pas concerné.
+    Renvoie (poses, points permutés, points ignorés)."""
+    from numpy.lib.stride_tricks import sliding_window_view
+    single = [(INDEX["l_" + n], INDEX["r_" + n]) for n in
+              ("eye", "ear", "shoulder", "elbow", "wrist", "hip", "knee", "ankle", "big_toe", "small_toe", "heel")]
+    out, n_swap, n_spike = [], 0, 0
+    for p, rate in zip(poses, fps):
+        kp, sc = np.array(p["kp"], float), np.array(p["sc"], copy=True)
+        T = len(kp)
+        h = max(2, int(round(half_s * rate)))
+        if T < 4 * h:
+            out.append(p)
+            continue
+        for q in range(kp.shape[1]):
+            K = kp[:, q]
+            K = np.where((np.nan_to_num(sc[:, q]) > 0)[..., None], K, np.nan)
+            with np.errstate(all="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                torso = np.nanmedian(np.linalg.norm(K[:, INDEX["l_shoulder"]] - K[:, INDEX["l_hip"]], axis=1))
+                if not np.isfinite(torso):
+                    continue
+
+                def around(Z):
+                    """médiane et dispersion des images voisines (sans l'image elle-même)"""
+                    w = sliding_window_view(np.concatenate([np.repeat(Z[:1] * np.nan, h, 0), Z,
+                                                            np.repeat(Z[:1] * np.nan, h, 0)]), 2 * h + 1, axis=0)
+                    w = np.delete(w, h, axis=-1)
+                    m = np.nanmedian(w, axis=-1)
+                    return m, np.nanmedian(np.linalg.norm(w - m[..., None], axis=-2), axis=-1)
+                for _ in range(2):
+                    med, _ = around(K[:, :23])
+                    for a, b in single:
+                        keep = np.linalg.norm(K[:, a] - med[:, a], axis=1) + np.linalg.norm(K[:, b] - med[:, b], axis=1)
+                        alt = np.linalg.norm(K[:, b] - med[:, a], axis=1) + np.linalg.norm(K[:, a] - med[:, b], axis=1)
+                        apart = np.linalg.norm(med[:, a] - med[:, b], axis=1)
+                        sw = np.where((alt < 0.4 * keep) & (apart > 0.12 * torso))[0]
+                        if not len(sw):
+                            continue
+                        ia, ib = [a], [b]
+                        if a == INDEX["l_wrist"]:          # la main suit son poignet
+                            ia, ib = [a] + LHAND_IDX, [b] + RHAND_IDX
+                        for A in (K, kp[:, q], sc[:, q]):
+                            t = A[np.ix_(sw, ia)].copy()
+                            A[np.ix_(sw, ia)] = A[np.ix_(sw, ib)]
+                            A[np.ix_(sw, ib)] = t
+                        n_swap += len(sw)
+                med, spread = around(K[:, :23])
+                jump = np.linalg.norm(K[:, :23] - med, axis=-1)
+                bad = (jump > 0.22 * torso) & (spread < 0.25 * jump)
+                bad[:, [INDEX[n] for n in ("l_elbow", "r_elbow", "l_wrist", "r_wrist")]] &= (
+                    jump[:, [INDEX[n] for n in ("l_elbow", "r_elbow", "l_wrist", "r_wrist")]] > 0.35 * torso)
+            sc[:, q, :23] = np.where(bad, 0.0, sc[:, q, :23])
+            n_spike += int(bad.sum())
+        out.append(dict(p, kp=kp.astype(np.asarray(p["kp"]).dtype), sc=sc))
+    return out, n_swap, n_spike
+
+
+def hide_guessed(poses, hand_min=0.8, sure=0.7, elbow_min=0.6):
+    """Retire les points que le détecteur a devinés au lieu de les voir.
+
+    Une main cachée (derrière le dos, par le corps) reçoit quand même 21 points, posés au hasard ou
+    sur l'autre main ; leur score est faible mais pas nul, et ils font tourner le poignet et sauter
+    le bras. Dans chaque vue : main au score moyen trop bas ignorée ; deux mains au même endroit :
+    celle dont le poignet est le moins sûr est ignorée (de vraies mains jointes ont deux poignets
+    nets) ; le coude d'un bras dont le poignet est ignoré doit être nettement vu.
+    L'autre caméra et la continuité du mouvement prennent le relais. Renvoie (poses, nombre)."""
+    ref = score_reference(poses)
+    out, n = [], 0
+    for p in poses:
+        kp, sc = np.asarray(p["kp"]), np.array(p["sc"], copy=True)
+        seen = np.nanmax(np.nan_to_num(sc), axis=-1) > 0
+        rel = np.nan_to_num(sc) / ref
+        hand, wrist, bad = {}, {}, {}
+        for s, idx in (("l", LHAND_IDX), ("r", RHAND_IDX)):
+            hand[s] = rel[..., idx].mean(-1)
+            wrist[s] = rel[..., INDEX[f"{s}_wrist"]]
+            bad[s] = hand[s] < hand_min
+        with np.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            palm = np.concatenate([np.linalg.norm(kp[..., i[0], :] - kp[..., i[9], :], axis=-1)[seen & (hand[s] > 0.9)]
+                                   for s, i in (("l", LHAND_IDX), ("r", RHAND_IDX))])
+            size = np.nanmedian(palm) if np.isfinite(palm).any() else np.nan
+            gap = np.linalg.norm(kp[..., LHAND_IDX, :] - kp[..., RHAND_IDX, :], axis=-1).mean(-1)
+            wgap = np.linalg.norm(kp[..., INDEX["l_wrist"], :] - kp[..., INDEX["r_wrist"], :], axis=-1)
+            same = (gap < 0.6 * size) | (wgap < 0.4 * size)
+        for s, o in (("l", "r"), ("r", "l")):
+            b = seen & (bad[s] | (same & (wrist[s] < wrist[o]) & (wrist[s] < sure)))
+            i, j = np.where(b)
+            sc[np.ix_(range(sc.shape[0]), range(sc.shape[1]), LHAND_IDX if s == "l" else RHAND_IDX)] *= ~b[..., None]
+            low = b & (wrist[s] < sure)
+            sc[..., INDEX[f"{s}_wrist"]] *= ~low
+            sc[..., INDEX[f"{s}_elbow"]] *= ~(low & (rel[..., INDEX[f"{s}_elbow"]] < elbow_min))
+            n += len(i)
+        out.append(dict(p, kp=kp, sc=sc))
+    return out, n
+
+
 # ----------------------------------------------------------------------------- nettoyage
 
 def remove_spikes(X, fps, max_jump=0.15, win=7):

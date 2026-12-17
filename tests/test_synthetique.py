@@ -73,6 +73,41 @@ def test_sync():
     ok("synchro audio", abs(d - true_d) < 0.003, f"trouvé {d * 1000:.1f} ms (vrai {true_d * 1000:.0f} ms), confiance {conf:.1f}")
 
 
+def test_sync_pc():
+    """Prise lancée par le Studio : bips audibles, puis bips inaudibles (volume du PC coupé) avec
+    des bruits qui ressemblent à un bip, différents dans chaque téléphone."""
+    sr, dur, true_d = 16000, 20.0, 0.21
+    starts = {"a": 1000.0, "b": 1040.0}                # horloges : b part 40 ms après a
+    chirps = [2240.0, 19700.0]
+    room = np.zeros(int((dur + 2) * sr), np.float32)    # voix et chocs entendus par les deux
+    for t in RNG.uniform(0.5, dur, 25):
+        k, m = int(t * sr), int(0.12 * sr)
+        room[k:k + m] += (RNG.normal(0, 0.3, m) * np.exp(-np.arange(m) / 500)).astype(np.float32)
+    tpl = sync.chirp_signal(sr)
+    read = pipeline.video.read_audio
+    try:
+        for audible in (True, False):
+            src = room.copy()
+            if audible:
+                for c in chirps:
+                    k = int((c - 1000.0) / 1000 * sr) + int(0.1 * sr) + sr
+                    src[k:k + len(tpl)] += 0.5 * tpl
+            n = int(dur * sr)
+            a = src[sr:sr + n].copy()
+            b = src[sr - int(true_d * sr):][:n].copy() * 0.5
+            for x, t0 in ((a, 6.8), (b, 15.4)):         # faux bips, sans rapport entre eux
+                x[int(t0 * sr):][:len(tpl)] += 0.6 * tpl
+            snd = {"a": a + RNG.normal(0, 0.004, n).astype(np.float32),
+                   "b": b + RNG.normal(0, 0.004, n).astype(np.float32)}
+            pipeline.video.read_audio = lambda p: snd[p]
+            meta = dict(chirps_at_pc=chirps, cameras={k: dict(started_at_pc=v) for k, v in starts.items()})
+            d = pipeline.compute_delays({"a": "a", "b": "b"}, None, meta, log=lambda *x: None)
+            ok(f"synchro PC, bips {'audibles' if audible else 'inaudibles + faux bips'}",
+               abs(d[1] - d[0] - true_d) < 0.005, f"trouvé {(d[1] - d[0]) * 1000:.1f} ms (vrai {true_d * 1000:.0f} ms)")
+    finally:
+        pipeline.video.read_audio = read
+
+
 # --------------------------------------------------------------------------- 2. intrinsèques
 
 def test_intrinsics():
@@ -1168,6 +1203,7 @@ def test_blender(path, X_gt):
 if __name__ == "__main__":
     print(f"Dossier de test : {OUT}")
     test_sync()
+    test_sync_pc()
     test_intrinsics()
     test_markers()
     test_layout_errors()

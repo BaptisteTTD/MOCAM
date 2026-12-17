@@ -20,7 +20,7 @@ Méthode : Levenberg-Marquardt avec résolution creuse directe, pondération rob
 des points 2D et des accélérations.
 """
 import numpy as np
-from scipy.sparse import coo_matrix, diags
+from scipy.sparse import coo_matrix, diags, kron
 from scipy.sparse.linalg import splu
 
 from .skeleton import BODY_IDX, INDEX, LHAND_IDX, RHAND_IDX
@@ -259,7 +259,7 @@ class _Problem:
             rt = r0 + np.arange(T * 3)
             rows.append(rt)
             cols.append(self.vid(np.repeat(np.arange(T), 3), j, np.tile(np.arange(3), T)))
-            vals.append(np.full(T * 3, w))
+            vals.append(np.broadcast_to(np.asarray(w, float).reshape(-1, 1), (T, 3)).ravel())
             r0 += T * 3
         if len(self.cont):
             c = self.cont
@@ -351,6 +351,67 @@ def _solve(prob, x0, max_iter=30, tol=1e-4):
     return x, it
 
 
+def _hidden_arms(X0, U, fps, local, strength=12.0):
+    """Bras vu par une seule caméra (ou aucune) : sa profondeur est ambiguë, l'avant-bras peut se
+    replier vers l'épaule tout en restant aligné sur l'image. On le retient, doucement, près de la pose
+    qu'il avait par rapport au buste avant et après. Renvoie des ancrages (articulation, cible, poids)."""
+    T = len(X0)
+    B, ok = _fill(X0[:, :23])
+    if not ok[[5, 6, 11, 12]].all():
+        return []
+    F = _torso(B)
+    out, t = [], np.arange(T)
+    for s in ("l", "r"):
+        sh = B[:, INDEX[f"{s}_shoulder"]]
+        for n in ("elbow", "wrist"):
+            j = INDEX[f"{s}_{n}"]
+            seen = np.isfinite(X0[:, j]).all(1)
+            idx = np.where(seen)[0]
+            if len(idx) < 5 or seen.all():
+                continue
+            loc = np.einsum("tji,tj->ti", F[idx], X0[idx, j] - sh[idx])
+            loc = np.stack([np.interp(t, idx, loc[:, k]) for k in range(3)], 1)
+            k = np.searchsorted(idx, t)
+            far = np.minimum(np.abs(t - idx[np.clip(k, 0, len(idx) - 1)]), np.abs(t - idx[np.clip(k - 1, 0, len(idx) - 1)]))
+            w = np.where(seen, 0.0, strength / U * np.clip(far / (0.1 * fps), 0, 1) * (0.2 + 0.8 * np.exp(-far / (1.5 * fps))))
+            out.append((local[j], sh + np.einsum("tij,tj->ti", F, loc), w[:, None]))
+    return out
+
+
+def _unseen_arms(Xb, obs, U, fps, local, strength=60.0):
+    """Second passage : coude ou poignet qu'aucune caméra ne voit pendant un moment. Il garde, par
+    rapport au buste, la pose qu'il avait juste avant et retrouve juste après (une main posée sur la
+    hanche y reste pendant que le buste se penche). Renvoie des ancrages (articulation, cible, poids)."""
+    T = len(Xb)
+    B = np.zeros((T, 23, 3))
+    for g in range(23):
+        B[:, g] = Xb[:, local[g]]
+    F = _torso(B)
+    out, t = [], np.arange(T)
+    for s in ("l", "r"):
+        sh = B[:, INDEX[f"{s}_shoulder"]]
+        for n in ("elbow", "wrist"):
+            j = local[INDEX[f"{s}_{n}"]]
+            seen = np.zeros(T)
+            m = obs[1] == j
+            np.maximum.at(seen, obs[0][m], obs[4][m])
+            # vu nettement, et pendant plusieurs images de suite (un point isolé est souvent faux)
+            h = max(1, int(0.1 * fps))
+            run = np.convolve(seen > 0.5, np.ones(2 * h + 1), "same") / (2 * h + 1)
+            sure = (seen > 0.5) & (run >= 0.5)
+            idx = np.where(sure)[0]
+            if len(idx) < 5 or len(idx) == T:
+                continue
+            k = np.searchsorted(idx, t)
+            a, b = idx[np.clip(k - 1, 0, len(idx) - 1)], idx[np.clip(k, 0, len(idx) - 1)]
+            far = np.where(sure, 0, np.minimum(np.abs(t - a), np.abs(t - b)))
+            loc = np.einsum("tji,tj->ti", F[idx], Xb[idx, j] - sh[idx])
+            loc = np.stack([np.interp(t, idx, loc[:, q]) for q in range(3)], 1)
+            w = strength / U * np.clip(far / (0.05 * fps), 0, 1) * np.exp(-far / (2.0 * fps))
+            out.append((j, sh + np.einsum("tij,tj->ti", F, loc), w[:, None]))
+    return out
+
+
 # ----------------------------------------------------------------------------- point d'entrée
 
 def _fill(X):
@@ -364,6 +425,159 @@ def _fill(X):
             for k in range(3):
                 X[:, j, k] = np.interp(t, t[ok[:, j]], X[ok[:, j], j, k])
     return X, ok.sum(0) >= 2
+
+
+def _arm_frames(B, side):
+    """Repère (T,3,3) lié à l'avant-bras : celui du buste, amené par la rotation la plus courte du
+    bras en croix à la direction coude -> poignet. B : (T,133,3)."""
+    g = lambda n: B[:, INDEX[n]]
+    unit = lambda v: v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-9)
+    lat = unit(g("l_shoulder") - g("r_shoulder"))
+    up = (g("l_shoulder") + g("r_shoulder") - g("l_hip") - g("r_hip")) / 2
+    up = unit(up - lat * np.sum(up * lat, 1, keepdims=True))
+    body = np.stack([lat, up, np.cross(lat, up)], axis=2)
+    a = lat if side == "l" else -lat
+    f = unit(g(f"{side}_wrist") - g(f"{side}_elbow"))
+    v, c = np.cross(a, f), np.sum(a * f, 1)
+    K = np.zeros((len(B), 3, 3))
+    K[:, 0, 1], K[:, 0, 2], K[:, 1, 2] = -v[:, 2], v[:, 1], -v[:, 0]
+    K[:, 1, 0], K[:, 2, 0], K[:, 2, 1] = v[:, 2], -v[:, 1], v[:, 0]
+    S = np.eye(3) + K + K @ K / np.maximum(1 + c, 0.05)[:, None, None]
+    U, _, Vt = np.linalg.svd(S)
+    return U @ Vt @ body
+
+
+def _fill_hand(Xh, body, side):
+    """Comble les images où la main est cachée : elle garde sa pose par rapport à l'avant-bras
+    (et passe progressivement d'une pose connue à la suivante) au lieu de rester fixe dans l'espace
+    pendant que le bras bouge. Renvoie (points, articulations utilisables)."""
+    if not np.isfinite(body[:, [INDEX[f"{side}_wrist"], INDEX[f"{side}_elbow"], 5, 6, 11, 12]]).all():
+        return _fill(Xh)
+    F = _arm_frames(body, side)
+    w = body[:, INDEX[f"{side}_wrist"]]
+    root = np.where(np.isfinite(Xh[:, :1]), Xh[:, :1], w[:, None])
+    loc = np.einsum("tji,tkj->tki", F, Xh - root)
+    loc[:, 0] = np.where(np.isfinite(Xh[:, 0]), 0.0, np.nan)
+    loc, usable = _fill(loc)
+    return np.einsum("tij,tkj->tki", F, loc) + w[:, None], usable
+
+
+def _torso(B):
+    """Repère (T,3,3) du buste : gauche, haut, avant (colonnes)."""
+    g = lambda n: B[:, INDEX[n]]
+    unit = lambda v: v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-9)
+    lat = unit(g("l_shoulder") - g("r_shoulder"))
+    up = (g("l_shoulder") + g("r_shoulder") - g("l_hip") - g("r_hip")) / 2
+    up = unit(up - lat * np.sum(up * lat, 1, keepdims=True))
+    return np.stack([lat, up, np.cross(lat, up)], axis=2)
+
+
+HEAD = ("nose", "l_eye", "r_eye", "l_ear", "r_ear")
+
+
+def rigid_head(X, W, fps, obs, cams, torso, cutoff=4.0):
+    """La tête est un objet rigide : on cherche à chaque image sa position et son orientation, au
+    lieu de laisser bouger séparément nez, yeux et oreilles. Cinq points proches, souvent cachés par
+    les cheveux ou une main, laissent sinon une oreille passer « en miroir » de l'autre côté du
+    visage : la tête et le cou se retournent. L'ajustement se fait sur les points 2D des caméras.
+    X (T,5,3) première estimation, W (T,5) confiance, obs : points 2D, torso (T,3,3) repère du buste.
+    Renvoie (points rigides, images peu sûres)."""
+    T = len(X)
+    ok = np.isfinite(X).all((1, 2))
+    W = np.where(np.isfinite(X).all(2), np.maximum(W, 0.02), 0.0)
+    if ok.sum() < 30 or T < 30:
+        return X, 0
+    sw = np.array([0, 2, 1, 4, 3])
+
+    def fit(P, w, M):
+        """Rotation propre (sans miroir) et position qui posent le modèle M sur P, (T,...)."""
+        r = np.ones_like(w)
+        for _ in range(5):
+            a = w * r
+            s = np.maximum(a.sum(1, keepdims=True), 1e-9)
+            cp = np.einsum("tk,tkj->tj", a, P) / s
+            cm = np.einsum("tk,kj->tj", a, M) / s
+            C = np.einsum("tk,tki,tkj->tij", a, P - cp[:, None], M[None] - cm[:, None])
+            U, S, Vt = np.linalg.svd(C)
+            d = np.sign(np.linalg.det(U @ Vt))
+            D = np.stack([np.ones(len(P)), np.ones(len(P)), d], 1)
+            R = np.einsum("tij,tj,tjk->tik", U, D, Vt)
+            t = cp - np.einsum("tij,tj->ti", R, cm)
+            e = np.linalg.norm(np.einsum("tij,kj->tki", R, M) + t[:, None] - P, axis=2)
+            r = 1 / (1 + (e / (0.10 * size)) ** 2)
+        return R, t, e
+
+    Z = np.nan_to_num(X)
+    # modèle : images où toute la tête est la mieux vue, rendu symétrique
+    q = np.where(ok, W.min(1), -1)
+    best = np.argsort(-q)[: max(30, int(0.3 * ok.sum()))]
+    best = best[ok[best]]
+    size = float(np.median(np.linalg.norm(Z[best, 3] - Z[best, 4], axis=1)))
+    D2 = np.median(np.linalg.norm(Z[best][:, :, None] - Z[best][:, None], axis=3), axis=0)
+    D2 = ((D2 + D2[sw][:, sw]) / 2) ** 2
+    J = np.eye(5) - 0.2
+    ev, E = np.linalg.eigh(-0.5 * J @ D2 @ J)
+    M = E[:, -3:] * np.sqrt(np.maximum(ev[-3:], 0))
+    # le modèle tiré des distances peut être en miroir : on garde le sens du plus grand nombre
+    es = [np.median(fit(Z[best], W[best], m)[2].mean(1)) for m in (M, -M)]
+    M = M if es[0] <= es[1] else -M
+    lat = M[3] - M[4]
+    lat = lat / np.linalg.norm(lat)
+    fw = M[0] - (M[3] + M[4]) / 2
+    fw = fw - lat * (fw @ lat)
+    fw = fw / np.linalg.norm(fw)
+    M = M @ np.stack([lat, np.cross(fw, lat), fw], 1)
+    R, t, e = fit(Z, W, M)
+    conf = W.sum(1) / 5 / (1 + (np.average(e, axis=1, weights=None) / (0.12 * size)) ** 2)
+    q0 = np.where(ok, conf, 0.0)
+    good = np.where(q0 >= np.percentile(q0, 30))[0]          # départ : images sûres, reliées entre elles
+    from scipy.spatial.transform import Rotation, Slerp
+    tt = np.clip(np.arange(T), good[0], good[-1])
+    R = Slerp(good, Rotation.from_matrix(R[good]))(tt).as_matrix()
+    Mc = M - M.mean(0)
+    ctr = np.einsum("kij,j->ki", fit(Z[good], W[good], M)[0], M.mean(0)) + t[good]
+    ctr = np.stack([np.interp(np.arange(T), good, ctr[:, k]) for k in range(3)], 1)
+    ot, ok_, ov, ox, ow = obs
+    Rv = np.stack([c["R"] for c in cams])[ov]
+    tv = np.stack([np.asarray(c["t"], float).ravel() for c in cams])[ov]
+    N, ar = len(ot), np.arange(len(ot))
+    D = diags([1.0, -2.0, 1.0], [0, 1, 2], shape=(T - 2, T)).tocsr()
+    lam_r, lam_t = 2.0 * (fps / (2 * np.pi * cutoff)) ** 4, 8.0 * (fps / (2 * np.pi * 6.0)) ** 4
+    for it in range(40):
+        # erreur en fraction de la largeur de tête ; un point incohérent avec la tête rigide
+        # (oreille devinée sur le visage, yeux sous les cheveux) perd vite son influence
+        c = (0.6, 0.35, 0.2)[min(it // 6, 2)]
+        Y = np.einsum("nij,nj->ni", R[ot], Mc[ok_])
+        Pc = np.einsum("nij,nj->ni", Rv, Y + ctr[ot]) + tv
+        z = np.maximum(Pc[:, 2], 1e-6)
+        s = z / size
+        e = (Pc[:, :2] / z[:, None] - ox) * s[:, None]
+        w = np.sqrt(ow) / (1 + np.sum(e * e, 1) / c ** 2)
+        Jp = np.stack([(Rv[:, k] - (Pc[:, k] / z)[:, None] * Rv[:, 2]) / z[:, None] * s[:, None] for k in (0, 1)], 1)
+        Jr = np.cross(Y[:, None], Jp)                        # d(w x Y) . j = w . (Y x j)
+        Jb = np.concatenate([Jr, Jp * size], axis=2) * w[:, None, None]
+        rows = np.repeat(np.stack([2 * ar, 2 * ar + 1], 1)[:, :, None], 6, 2)
+        cols = np.repeat((ot[:, None] * 6 + np.arange(6))[:, None], 2, 1)
+        Jm = coo_matrix((Jb.ravel(), (rows.ravel(), cols.ravel())), shape=(2 * N, 6 * T)).tocsc()
+        g = Jm.T @ (e * w[:, None]).ravel()
+        step = Rotation.from_matrix(R[1:] @ np.transpose(R[:-1], (0, 2, 1))).as_rotvec()
+        acc = np.concatenate([(step[1:] - step[:-1]), D @ ctr / size], 1)
+        S = np.array([lam_r] * 3 + [lam_t] * 3)
+        rel = Rotation.from_matrix(R @ np.transpose(torso, (0, 2, 1))).as_rotvec()
+        an = np.linalg.norm(rel, axis=1, keepdims=True)
+        exc = rel * np.maximum(1 - np.radians(50) / np.maximum(an, 1e-6), 0)   # cou : 50 degrés libres
+        grad = (D.T @ (acc * S)) + np.c_[0.6 * exc, np.zeros((T, 3))]
+        A = Jm.T @ Jm + kron(D.T @ D, diags(S)) + diags(np.tile([0.1 + 0.02] * 3 + [0.05] * 3, T))
+        x = -splu(A.tocsc()).solve(g + grad.ravel()).reshape(T, 6)
+        n = np.linalg.norm(x[:, :3], axis=1, keepdims=True)
+        x[:, :3] *= np.minimum(1, 0.35 / np.maximum(n, 1e-9))
+        R = Rotation.from_rotvec(x[:, :3]).as_matrix() @ R
+        ctr = ctr + x[:, 3:] * size
+        if it > 18 and n.max() < 2e-3:
+            break
+    out = np.einsum("tij,kj->tki", R, Mc) + ctr[:, None]
+    moved = np.linalg.norm(out - Z, axis=2).max(1)
+    return out, int((moved > 0.35 * size).sum())
 
 
 def _median_err(prob, x):
@@ -416,11 +630,14 @@ def optimize(X0, cams, poses, choices, fps, cfg=None, log=print, frames=None, ma
     k_min = U / 4 * np.radians(cfg.get("knee_min_deg", 2.0))
     knee_kw = dict(knees=legs, k_knee=cfg.get("knee_weight", 2000.0) / U, knee_min=k_min,
                    knee_tan=np.tan(np.radians(cfg.get("knee_side_deg", 30.0))))
+    anchors = _hidden_arms(X0, U, fps, local) if cfg.get("hidden_arms", True) else []
     e0 = None
     for k in range(2):                         # longueurs d'os ré-estimées une fois
         L = np.median(np.linalg.norm(Xb[:, ia] - Xb[:, ib], axis=2), axis=0)
+        if k == 1 and cfg.get("hidden_arms", True):
+            anchors = anchors + _unseen_arms(Xb, obs, U, fps, local)
         prob = _Problem(T, len(joints), cams, obs, bones, L, kacc, contacts=cont,
-                        k_contact=cfg.get("contact_weight", 2500.0) / U, **knee_kw)
+                        k_contact=cfg.get("contact_weight", 2500.0) / U, anchors=anchors, **knee_kw)
         e0 = _median_err(prob, Xb.ravel()) if e0 is None else e0
         x, its = _solve(prob, Xb.ravel(), max_iter if k == 0 else max_iter // 3)
         Xb = x.reshape(T, len(joints), 3)
@@ -429,6 +646,20 @@ def optimize(X0, cams, poses, choices, fps, cfg=None, log=print, frames=None, ma
     out[:, sel] = Xb[:, [local[g] for g in sel]]
     lens = np.linalg.norm(Xb[:, ia] - Xb[:, ib], axis=2)
     kr = _knee_res(Xb, legs, k_min, knee_kw["knee_tan"]) if legs else np.zeros((T, 0, 2))
+    hj = [INDEX[n] for n in HEAD]
+    if all(usable[local[g]] for g in hj):
+        Wh = np.zeros((len(cams), T, 5))
+        for k, g in enumerate(hj):
+            m = obs[1] == local[g]
+            Wh[obs[2][m], obs[0][m], k] = obs[4][m]
+        m = np.isin(obs[1], [local[g] for g in hj])
+        pos = {local[g]: k for k, g in enumerate(hj)}
+        ho = (obs[0][m], np.array([pos[j] for j in obs[1][m]]), obs[2][m], obs[3][m], obs[4][m])
+        Wh = np.sort(Wh, axis=0)                  # un point n'est sûr que vu par deux caméras
+        out[:, hj], n_head = rigid_head(out[:, hj], Wh[-2] + 0.15 * Wh[-1], fps, ho, cams, _torso(out))
+        stats["head_fixed_frames"] = n_head
+        if n_head:
+            log(f"  tête : {n_head} image(s) mal orientée(s) corrigée(s)")
     stats["knees"] = dict(back_frames=int((kr[..., 0] < -0.002).sum()),
                           side_frames=int((np.abs(kr[..., 1]) > 0.002).sum()))
     stats["body"] = dict(observations=int(len(obs[0])), contacts=int(len(cont)), iterations=its,
@@ -441,7 +672,7 @@ def optimize(X0, cams, poses, choices, fps, cfg=None, log=print, frames=None, ma
     for side, hidx in (("l", LHAND_IDX), ("r", RHAND_IDX)):
         joints = list(hidx)
         local = {g: i for i, g in enumerate(joints)}
-        Xh, usable = _fill(X0[:, joints])
+        Xh, usable = _fill_hand(X0[:, joints], out, side)
         if usable.sum() < 10 or not usable[0]:
             continue
         obs = _observations(cams, poses, choices, frames, thr, joints)
@@ -451,6 +682,17 @@ def optimize(X0, cams, poses, choices, fps, cfg=None, log=print, frames=None, ma
         obs = tuple(o[keep] for o in obs)
         wrist = out[:, INDEX[f"{side}_wrist"]]
         Xh = Xh + (wrist - Xh[:, 0])[:, None, :]          # main posée sur le poignet du corps
+        # main vue par une seule caméra : à plat, elle peut se retourner sans que l'image change ;
+        # on la retient, doucement, près de la pose interpolée entre les images bien vues
+        both = np.where(np.isfinite(X0[:, joints, 0]).mean(1) > 0.6)[0]
+        held = []
+        if len(both) >= 5 and len(both) < T:
+            t = np.arange(T)
+            k = np.searchsorted(both, t)
+            far = np.minimum(np.abs(t - both[np.clip(k, 0, len(both) - 1)]),
+                             np.abs(t - both[np.clip(k - 1, 0, len(both) - 1)]))
+            wh = (cfg.get("hidden_hand", 40.0) / U * np.clip(far / (0.1 * fps), 0, 1))[:, None]
+            held = [(j, Xh[:, j].copy(), wh) for j in range(1, len(joints)) if usable[j]]
         bones = [(local[a], local[b], w * w_bone / U) for a, b, w in _hand_bones(hidx)
                  if usable[local[a]] and usable[local[b]]]
         ia, ib = [b[0] for b in bones], [b[1] for b in bones]
@@ -459,7 +701,7 @@ def optimize(X0, cams, poses, choices, fps, cfg=None, log=print, frames=None, ma
         for k in range(2):
             L = np.median(np.linalg.norm(Xh[:, ia] - Xh[:, ib], axis=2), axis=0)
             prob = _Problem(T, len(joints), cams, obs, bones, L, kacc,
-                            anchors=[(0, wrist, cfg.get("tie_weight", 3000.0) / U)], rel_to=0)
+                            anchors=[(0, wrist, cfg.get("tie_weight", 3000.0) / U)] + held, rel_to=0)
             e0 = _median_err(prob, Xh.ravel()) if e0 is None else e0
             x, its = _solve(prob, Xh.ravel(), max_iter if k == 0 else max_iter // 3)
             Xh = x.reshape(T, len(joints), 3)

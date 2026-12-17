@@ -42,6 +42,35 @@ def audio_delay(audio_ref, audio_other, sr=16000, max_lag_s=20.0, env_sr=1000):
     return float(d / env_sr), float(conf)
 
 
+def ambient_delay(audio_ref, audio_other, prior=0.0, window=0.5, sr=16000):
+    """Décalage d'après tout le son de la pièce (voix, pas, chocs) entendu par deux téléphones,
+    cherché seulement à +/- window s du décalage donné par leurs horloges (prior).
+    Corrélation à phase seule (GCC-PHAT) : insensible au volume et au timbre des micros.
+    Retourne (d, fiable) ; fiable si le pic est net, ou confirmé par les attaques sonores."""
+    if min(audio_ref.size, audio_other.size) < sr or not (np.any(audio_ref) and np.any(audio_other)):
+        return float(prior), False
+
+    def peak(a, b, rate, phat):
+        n = 1 << int(np.ceil(np.log2(a.size + b.size + window * rate * 2)))
+        S = np.conj(np.fft.rfft(a, n)) * np.fft.rfft(b, n)
+        if phat:
+            f = np.fft.rfftfreq(n, 1.0 / rate)
+            S = np.where((f > 200) & (f < 6000), S / (np.abs(S) + 1e-9), 0.0)
+        c = np.fft.irfft(S, n)
+        lags = np.arange(int((prior - window) * rate), int((prior + window) * rate) + 1)
+        v = c[lags % n]
+        k = int(np.argmax(v))
+        far = v[np.abs(lags - lags[k]) > 0.03 * rate]
+        return lags[k] / rate, float(v[k] / (far.max() + 1e-12)), float(v[k] / (v.std() + 1e-12))
+
+    d, ratio, sigma = peak(audio_ref, audio_other, sr, True)
+    d_onset, _, _ = peak(_onset_envelope(audio_ref, sr), _onset_envelope(audio_other, sr), 1000, False)
+    # au bord de la zone de recherche : ce n'est pas un vrai maximum
+    inside = abs(d - prior) < window - 0.02
+    ok = inside and ((sigma >= 7.0 and ratio >= 1.5) or abs(d - d_onset) <= 0.03)
+    return float(d), bool(ok)
+
+
 # ----------------------------------------------------------------------------- chirp
 # Signal sonore joué par MOCAM Studio (haut-parleurs du PC) juste après le départ
 # de l'enregistrement. Le même signal est généré dans l'interface (Web Audio).
@@ -136,6 +165,25 @@ def match_chirps(peaks, offsets_s, tol=0.08):
             if score > best_score:
                 best, best_score = m, score
     return best
+
+
+def find_expected_chirps(audio, expected_s, window=0.6, tol=0.03, min_conf=12.0, sure_conf=60.0):
+    """Bips du PC cherchés seulement autour de l'instant attendu (expected_s, d'après les
+    horloges). Le détecteur réagit aussi aux voix et aux chocs (confiance 15 à 100) : un bip
+    n'est cru que si un autre bip tombe au bon écart, ou s'il est très net à lui seul.
+    Renvoie {indice du bip: temps dans la piste}."""
+    hits = {}
+    for k, e in enumerate(expected_s):
+        t, conf = find_chirp(audio, search=(e - window, e + window + CHIRP["dur"]))
+        if t is not None and conf >= min_conf and abs(t - e) <= window:
+            hits[k] = (t, conf)
+    good = {}
+    for k, (t, conf) in hits.items():
+        paired = any(j != k and abs((t - u) - (expected_s[k] - expected_s[j])) <= tol
+                     for j, (u, _) in hits.items())
+        if paired or conf >= sure_conf:
+            good[k] = t
+    return good
 
 
 def align_chirp_sets(ref, other, prior=None, window=None, tol=0.03):

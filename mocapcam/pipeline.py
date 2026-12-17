@@ -336,13 +336,38 @@ def compute_delays(norm_videos, manual=None, take_meta=None, log=print):
         [take_meta["chirp_at_pc"]] if take_meta and take_meta.get("chirp_at_pc") else [])
     if chirps and not manual:
         offs = [(c - chirps[0]) / 1000.0 for c in chirps]
+        cams = take_meta.get("cameras", {})
+        st = {n: (cams.get(n) or {}).get("started_at_pc") for n in names}
+        clocks = all(v is not None for v in st.values())
         found = {}
         for n in names:
-            peaks = sync.find_chirps(audio[n], max_n=len(chirps) + 2)
-            found[n] = sync.match_chirps(peaks, offs)
+            if clocks:       # le bip ne peut être qu'à l'instant donné par les horloges
+                found[n] = sync.find_expected_chirps(audio[n], [(c - st[n]) / 1000.0 for c in chirps])
+            else:
+                peaks = sync.find_chirps(audio[n], max_n=len(chirps) + 2)
+                found[n] = sync.match_chirps(peaks, offs)
             desc = ", ".join(f"{t:.3f} s" for _, t in sorted(found[n].items())) or "aucun"
             log(f"  {n} : bip(s) trouvé(s) à {desc}")
         common = set.intersection(*(set(f) for f in found.values())) if found else set()
+        if clocks:
+            # tout le son de la pièce : contrôle les bips, ou les remplace s'ils sont inaudibles
+            prior = [-(st[n] - st[names[0]]) / 1000.0 for n in names]
+            amb = [(0.0, True)] + [sync.ambient_delay(audio[names[0]], audio[n], p)
+                                   for n, p in zip(names[1:], prior[1:])]
+            if common:
+                d = [float(np.mean([found[n][k] - found[names[0]][k] for k in common])) for n in names]
+                if any(ok and abs(a - b) > 0.08 for a, (b, ok) in zip(d, amb)):
+                    log("  bips contredits par le reste du son : ignorés")
+                    common = set()
+            if not common:
+                log("  ATTENTION : bip de synchro inaudible (volume du PC coupé ou trop bas ?).")
+                take_meta["_sync_rough"] = not all(ok for _, ok in amb)
+                delays = [0.0]
+                for n, p, (a, ok) in zip(names[1:], prior[1:], amb[1:]):
+                    delays.append(a if ok else p)
+                    log(f"  {n} : décalage {delays[-1] * 1000:+.1f} ms par rapport à {names[0]} "
+                        + ("(son de la pièce)" if ok else "(horloges des téléphones, approximatif)"))
+                return delays
         if common:
             ks = sorted(common)
             delays = []
@@ -357,12 +382,6 @@ def compute_delays(norm_videos, manual=None, take_meta=None, log=print):
                     if drift is not None and abs(drift) > 20:
                         log("  ATTENTION : forte dérive entre les deux bips, vérifiez les cadences.")
             return delays
-        cams = take_meta.get("cameras", {})
-        st = {n: cams.get(n, {}).get("started_at_pc") for n in names}
-        if all(v is not None for v in st.values()):
-            log("  ATTENTION : bip peu audible, synchro par les horloges des téléphones "
-                "(précision ~1 image). Montez le volume du PC.")
-            return [-(st[n] - st[names[0]]) / 1000.0 for n in names]
 
     # 2) prise manuelle : clap au début
     delays = [0.0]
@@ -779,6 +798,14 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
         poses.append(pose2d.run_video(p, os.path.join(work, f"pose2d_{n}_{cam_fps[n]}.npz"),
                                       force=force, log=log, **cfg["pose"]))
 
+    poses, crossed, spikes = triangulate.clean_detections(poses, [cam_fps[n] for n in norm])
+    if crossed or spikes:
+        log(f"  erreurs isolées du détecteur : {crossed} point(s) gauche/droite inversés remis en place, "
+            f"{spikes} point(s) aberrant(s) ignoré(s)")
+    poses, hidden = triangulate.hide_guessed(poses)
+    if hidden:
+        log(f"  mains cachées, ignorées dans la vue concernée : {hidden} image(s)")
+
     # toutes les caméras ramenées sur la même base de temps (décalage sous-image inclus)
     names = list(norm)
     T = int(poses[0]["kp"].shape[0] / cam_fps[names[0]] * fps)
@@ -787,7 +814,8 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
         wide = not ((meta or {}).get("chirps_at_pc") or (meta or {}).get("chirp_at_pc")
                     or (meta or {}).get("_chirp_ok"))
         delays = syncbody.refine(cams, poses, names, [cam_fps[n] for n in names], fps, delays, T, vol,
-                                 cfg["reconstruction"], log, search_s=1.0 if wide else 0.35)
+                                 cfg["reconstruction"], log,
+                                 search_s=1.0 if wide else 0.5 if (meta or {}).get("_sync_rough") else 0.35)
     delays_body = list(delays)
     poses = [triangulate.resample_pose(p, cam_fps[n], fps, d, T) for p, n, d in zip(poses, names, delays)]
     delays = [0.0] * len(poses)

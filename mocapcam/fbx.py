@@ -141,6 +141,12 @@ def retarget(anim_fbx, character, out_fbx, glb_path=None, root_mode="RELATIVE", 
     rep = _run_blender(args, "MOCAPCAM_RETARGET_OK", blender, log)
     if rep:
         log(f"  personnage animé : {out_fbx} ({rep.get('animated')} os animés)")
+        col = rep.get("collisions") or {}
+        if col.get("error"):
+            log(f"  bras dans le corps : correction impossible ({col['error']}), animation laissée telle quelle")
+        elif col.get("before"):
+            log(f"  bras dans le corps : {col['before']} image(s) corrigée(s), il en reste {col['after']} "
+                f"(profondeur max. {col['depth_before_cm']:.1f} -> {col['depth_after_cm']:.1f} cm)")
     return rep
 
 
