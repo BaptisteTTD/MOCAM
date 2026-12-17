@@ -406,6 +406,12 @@ def _standalone_delays(names, audio, take_meta, log):
     cams = take_meta.get("cameras", {})
     st = {n: (cams.get(n) or {}).get("started_at_ms") for n in names}
     clocks = all(isinstance(v, (int, float)) for v in st.values())
+    # téléphones jumelés : heures notées sur l'horloge du maître, justes à quelques ms près
+    groups = {(cams.get(n) or {}).get("group") for n in names}
+    paired = clocks and len(groups) == 1 and None not in groups
+    win = 0.5 if paired else 3.0
+    if paired:
+        log("  téléphones jumelés : départs notés sur l'horloge du téléphone maître")
     peaks = {}
     for n in names:
         peaks[n] = sync.find_chirps(audio[n], max_n=8)
@@ -421,8 +427,8 @@ def _standalone_delays(names, audio, take_meta, log):
         r = None
         if peaks[ref] and peaks[n]:
             if clocks:
-                r = sync.align_chirp_sets(peaks[ref], peaks[n], prior[n], window=3.0)
-            if r is None:
+                r = sync.align_chirp_sets(peaks[ref], peaks[n], prior[n], window=win)
+            if r is None and not paired:
                 r = sync.align_chirp_sets(peaks[ref], peaks[n])
         if r is not None:
             d, k, drift = r
@@ -433,6 +439,8 @@ def _standalone_delays(names, audio, take_meta, log):
         else:
             ok = False
             d, conf = sync.audio_delay(audio[ref], audio[n])
+            if paired and abs(d - prior[n]) > 0.3:
+                conf = 0.0          # son de la pièce en désaccord avec les horloges jumelées : non retenu
             if conf >= 1.5 or not clocks:
                 log(f"  {n} : pas de bip commun, synchro par le clap : décalage {d * 1000:+.1f} ms"
                     f" (confiance {conf:.1f})")

@@ -263,17 +263,21 @@ ajoutée.
 
 ### Filmer sans PC : le mode autonome
 
-Pas de PC sur le lieu du tournage ? Les téléphones peuvent filmer seuls et garder leurs vidéos.
+Pas de PC sur le lieu du tournage ? Les téléphones filment seuls et gardent leurs vidéos. iPhone et
+Android se mélangent sans problème.
 
-1. Sur l'écran de connexion de l'app, touchez **Mode autonome (sans PC)** sur chaque téléphone
-   (donnez d'abord à chacun un nom différent : iphone, poco…).
-2. Placez les caméras et les boules comme d'habitude. **Bloquer l'expo** fige l'exposition et la mise au point.
-3. Lancez **REC** sur chaque téléphone, puis touchez **Bip** sur **un seul** téléphone : tous
-   enregistrent ce son, c'est lui qui les synchronise. Jouez la scène, rejouez **Bip** juste avant la fin
-   (synchro vérifiée deux fois), puis **Stop** partout. Pas de bip ? Un clap net au début marche aussi.
-4. De retour au PC, connectez chaque téléphone à MOCAM Studio (QR code), touchez **Vidéos autonomes**
-   puis **Tout envoyer**. Le Studio range ensemble les vidéos filmées en même temps : une prise par scène,
-   dans l'onglet **Prises**, prête à traiter.
+1. Donnez à chaque téléphone un nom différent (iphone, poco…), puis touchez **Mode autonome (sans PC)**
+   sur **un** téléphone : ce sera le maître.
+2. Sur le maître, touchez **Jumeler** : il affiche un QR code. Sur chaque autre téléphone, ouvrez MOCAM
+   et scannez ce QR code depuis l'écran de connexion. Les téléphones doivent être sur le même Wi-Fi,
+   ou sur le partage de connexion du maître.
+3. Placez les caméras et les boules comme d'habitude. **Bloquer l'expo** sur le maître fige
+   l'exposition de tous les téléphones.
+4. **REC** sur le maître : tous les téléphones filment au même instant. Le bip de synchro part tout seul
+   2 s après le départ, puis juste avant l'arrêt. **Stop** sur le maître arrête tout le monde.
+5. De retour au PC, connectez chaque téléphone à MOCAM Studio (QR code), touchez **Vidéos autonomes**
+   puis **Tout envoyer**. Le Studio range ensemble les vidéos d'une même prise, dans l'onglet
+   **Prises**, prête à traiter.
 
 Les vidéos restent sur le téléphone jusqu'à ce que vous les supprimiez (bouton **Vidéos**). Autre
 chemin : **Partager** chaque vidéo vers le PC (sur iPhone, elles sont aussi dans l'app Fichiers,

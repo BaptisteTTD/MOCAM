@@ -39,6 +39,14 @@ export interface ClipMeta {
   beeps_ms?: number[]
   /** déjà envoyée à MOCAM Studio */
   sent?: boolean
+  /** même valeur pour les vidéos d'une même prise filmée par des téléphones jumelés */
+  group?: string
+  /** rôle dans le jumelage : 'maître' ou 'suiveur' */
+  paired?: string
+  /** horloge des heures notées : 'maître' (suiveur jumelé) ou 'téléphone' */
+  clock?: string
+  /** suiveur : horloge du maître − horloge de ce téléphone, au départ (ms) */
+  clock_offset_ms?: number
 }
 
 export function clipsDir(): Directory {

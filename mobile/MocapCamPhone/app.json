@@ -2,7 +2,7 @@
   "expo": {
     "name": "MOCAM",
     "slug": "mocapcam-phone",
-    "version": "1.10.0",
+    "version": "1.11.0",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -12,7 +12,7 @@
       "infoPlist": {
         "NSCameraUsageDescription": "MOCAM films the actor for motion capture.",
         "NSMicrophoneUsageDescription": "Sound is used to precisely synchronise the phones with each other.",
-        "NSLocalNetworkUsageDescription": "MOCAM connects to MOCAM Studio on your PC over Wi-Fi.",
+        "NSLocalNetworkUsageDescription": "MOCAM connects to MOCAM Studio on your PC, and to your other phones in standalone mode, over Wi-Fi.",
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true,
           "NSAllowsArbitraryLoads": true
@@ -22,7 +22,7 @@
         "LSSupportsOpeningDocumentsInPlace": true,
         "ITSAppUsesNonExemptEncryption": false
       },
-      "buildNumber": "18"
+      "buildNumber": "19"
     },
     "android": {
       "package": "com.mocam.app",
@@ -38,7 +38,7 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
-      "versionCode": 18
+      "versionCode": 19
     },
     "plugins": [
       [

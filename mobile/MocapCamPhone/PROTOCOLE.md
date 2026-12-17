@@ -57,3 +57,17 @@ les vidéos d'un même import vont dans la même prise).
 `take.json` d'une prise autonome : `"standalone": true`, et pour chaque caméra les champs ci-dessus.
 Au traitement, les bips sont cherchés dans chaque vidéo et superposés (l'écart entre les bips est le
 même partout) ; les horloges guident l'appariement, puis le clap, puis les horloges seules en secours.
+
+### Téléphones jumelés (app 1.11)
+Un téléphone « maître » (bouton Jumeler) ouvre un serveur TCP (port 47820, ou suivants) et affiche
+un QR code `{"mocamPair":1,"hosts":[…],"port":47820,"token":"…","name":"…"}` ; les autres le scannent
+depuis l'écran de connexion. Messages JSON, un par ligne, identiques sur iPhone et Android :
+- suiveur → maître : `hello {token, name, device, platform, model}`, `ping {c}`, `status {recording, clip}`
+- maître → suiveur : `welcome {name}`, `pong {c, s}`, `rec {at, group}`, `stop`, `lock {on}`
+
+Le suiveur cale son horloge sur celle du maître (ping/pong, aller-retour le plus court) ; `rec.at` est
+l'heure de départ sur l'horloge du maître, ~0,8 s dans le futur : tous partent ensemble. Le maître
+seul joue le bip 2 s après le départ, et juste avant l'arrêt (deux bips joués en même temps par
+plusieurs téléphones se brouilleraient). Les `.json` des suiveurs notent les heures sur l'horloge du
+maître (`clock: "maître"`, `clock_offset_ms`) et le même `group` : le Studio range ces vidéos dans la
+même prise, et cherche les bips à 0,5 s près de l'instant donné par les horloges.

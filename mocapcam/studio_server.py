@@ -36,7 +36,7 @@ from .paths import FROZEN, ROOT, say, self_command
 
 UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "studio_ui")
 # version du serveur : l'interface (index.html) vérifie qu'elle parle au serveur de la même version
-STUDIO_VERSION = "1.18.0"
+STUDIO_VERSION = "1.18.1"
 
 # horloge du PC en ms (monotone, calée sur l'heure système au démarrage)
 _EPOCH = time.time() * 1000 - time.monotonic() * 1000
@@ -986,14 +986,21 @@ class Studio:
                 out.append((d, meta))
         return out
 
-    def find_standalone_take(self, device, clip, started_at, duration_s):
+    def find_standalone_take(self, device, clip, started_at, duration_s, group=None):
         """Prise autonome où ranger cette vidéo : celle qui la contient déjà (renvoi), sinon celle
-        dont un enregistrement recouvre le sien, sans vidéo du même téléphone."""
+        des téléphones jumelés avec elle (même groupe), sinon celle dont un enregistrement recouvre
+        le sien, sans vidéo du même téléphone."""
         takes = self._standalone_takes()
         for name, meta in takes:
             for cam, c in meta.get("cameras", {}).items():
                 if clip and c.get("clip") == clip and c.get("device") == device:
                     return name, cam
+        if group:
+            for name, meta in takes:
+                cams = meta.get("cameras", {}).values()
+                if any(c.get("group") == group for c in cams) and \
+                        not any(device and c.get("device") == device for c in cams):
+                    return name, None
         if not started_at:
             return None, None
         end = started_at + (duration_s or 0) * 1000
@@ -1021,7 +1028,8 @@ class Studio:
             started = info.get("started_at_ms")
             existing_cam = None
             if not take:
-                take, existing_cam = self.find_standalone_take(device, clip, started, info.get("duration_s"))
+                take, existing_cam = self.find_standalone_take(device, clip, started, info.get("duration_s"),
+                                                               info.get("group"))
             created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started / 1000)) if started \
                 else time.strftime("%Y-%m-%d %H:%M:%S")
             if not take:

@@ -8,6 +8,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  useWindowDimensions,
   Text,
   TextInput,
   View,
@@ -41,6 +42,8 @@ import {
   type ScannedObject,
   type ScannedObjectType,
 } from 'react-native-vision-camera'
+import { PairFollower, PairMaster, pairQrValue, parsePairQr, type Follower, type FollowerState, type PairInfo, type PairMsg } from './src/pair'
+import qrcode from 'qrcode-generator'
 import { parseQr, StudioClient, type ConnectInfo, type ConnState, type StudioCommand } from './src/studio'
 import { decodeQr } from './src/qr'
 import { num, t, tStudio } from './src/i18n'
@@ -68,7 +71,7 @@ import {
   type Settings,
 } from './src/settings'
 
-const APP_VERSION = '1.10.0'
+const APP_VERSION = '1.11.0'
 
 // Erreurs hors affichage (minuteries, callbacks natifs) : on les montre à l'écran
 // au lieu de laisser l'app se fermer.
@@ -130,6 +133,8 @@ function AppInner() {
   const [info, setInfo] = useState<ConnectInfo | null>(null)
   // mode autonome : filmer sans MOCAM Studio, vidéos gardées sur le téléphone
   const [solo, setSolo] = useState(false)
+  // QR code d'un téléphone maître scanné : ce téléphone le suit
+  const [pairJoin, setPairJoin] = useState<PairInfo | null>(null)
   const cam = useCameraPermission()
   const mic = useMicrophonePermission()
 
@@ -167,17 +172,23 @@ function AppInner() {
           setInfo(i)
         }}
         onStandalone={() => setSolo(true)}
+        onPair={(p) => {
+          setPairJoin(p)
+          setSolo(true)
+        }}
       />
     )
   }
   return (
     <CaptureScreen
       info={info}
+      pairJoin={solo ? pairJoin : null}
       settings={settings}
       onSettings={updateSettings}
       onDisconnect={() => {
         setInfo(null)
         setSolo(false)
+        setPairJoin(null)
       }}
     />
   )
@@ -190,11 +201,13 @@ function ConnectScreen({
   onSettings,
   onConnect,
   onStandalone,
+  onPair,
 }: {
   settings: Settings
   onSettings: (s: Settings) => void
   onConnect: (i: ConnectInfo, raw: string) => void
   onStandalone: () => void
+  onPair: (p: PairInfo) => void
 }) {
   const [scanning, setScanning] = useState(true)
   const [bad, setBad] = useState(false)
@@ -203,6 +216,14 @@ function ConnectScreen({
   const onCode = useCallback(
     (value: string) => {
       if (done.current) return
+      const p = parsePairQr(value)
+      if (p) {
+        // QR code d'un téléphone maître (mode autonome jumelé)
+        done.current = true
+        setScanning(false)
+        onPair(p)
+        return
+      }
       const i = parseQr(value)
       if (i && i.token) {
         done.current = true
@@ -212,7 +233,7 @@ function ConnectScreen({
         setBad(true)
       }
     },
-    [onConnect],
+    [onConnect, onPair],
   )
   const lastInfo = settings.lastQr ? parseQr(settings.lastQr) : null
 
@@ -227,7 +248,10 @@ function ConnectScreen({
         <Text style={styles.scanHint}>
           {bad
             ? t("Ce n'est pas un QR code de MOCAM Studio", "This isn't a MOCAM Studio QR code")
-            : t('Visez le QR code affiché par MOCAM Studio sur le PC', 'Aim at the QR code shown by MOCAM Studio on the PC')}
+            : t(
+                'Visez le QR code de MOCAM Studio sur le PC, ou celui du téléphone maître (mode autonome)',
+                'Aim at the MOCAM Studio QR code on the PC, or at the lead phone’s one (standalone mode)',
+              )}
         </Text>
       </View>
       <ScrollView style={{ flex: 2 }} contentContainerStyle={styles.sideContent}>
@@ -349,9 +373,12 @@ function CaptureScreen({
   settings,
   onSettings,
   onDisconnect,
+  pairJoin,
 }: {
   /** null : mode autonome (pas de PC) */
   info: ConnectInfo | null
+  /** mode autonome : téléphone maître à suivre (son QR code a été scanné) */
+  pairJoin?: PairInfo | null
   settings: Settings
   onSettings: (s: Settings) => void
   onDisconnect: () => void
@@ -674,8 +701,12 @@ function CaptureScreen({
         )
         const started = Date.now()
         if (soloMetaRef.current && soloMetaRef.current.clip === take) {
-          soloMetaRef.current.started_at_ms = started
-          soloMetaRef.current.called_at_ms = called
+          // téléphone suiveur : heures notées sur l'horloge du maître
+          const f = followerRef.current
+          const shift = f && f.synced ? f.offset : 0
+          soloMetaRef.current.started_at_ms = Math.round(started + shift)
+          soloMetaRef.current.called_at_ms = Math.round(called + shift)
+          if (f) soloMetaRef.current.clock_offset_ms = Math.round(shift)
         }
         setRecording({ take, since: started })
         client?.send({ t: 'recording', take, called_at: called, started_at: started })
@@ -689,30 +720,27 @@ function CaptureScreen({
 
   // ---------------------------------------------------------------- mode autonome
   /** REC / Stop sur le téléphone, sans PC : la vidéo et son .json restent sur le téléphone. */
+  // Jumelage : un téléphone maître lance et arrête l'enregistrement de tous les téléphones,
+  // et joue le bip de synchro 2 s après le départ (puis juste avant l'arrêt).
+  const masterRef = useRef<PairMaster | null>(null)
+  const followerRef = useRef<PairFollower | null>(null)
+  const [followers, setFollowers] = useState<Follower[]>([])
+  const [pairInfo, setPairInfo] = useState<PairInfo | null>(null)
+  const [pairOpen, setPairOpen] = useState(false)
+  const [follow, setFollow] = useState<{ state: FollowerState; detail?: string }>({ state: 'connecting' })
+  const beepTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const soloBusy = useRef(false)
-  const soloToggle = useCallback(async () => {
-    if (recorderRef.current?.isRecording) {
-      await stopRef.current()
-      return
-    }
-    if (soloBusy.current) return
-    soloBusy.current = true
-    try {
-      await soloStart()
-    } finally {
-      soloBusy.current = false
-    }
-  }, [])
-  const soloStart = async () => {
-    const cam = nameRef.current
-    const id = clipId(cam, Date.now())
+  const role: 'alone' | 'master' | 'follower' = pairJoin ? 'follower' : pairInfo ? 'master' : 'alone'
+
+  const newSoloMeta = (clip: string, group?: string): ClipMeta => {
     const ls = liveRef.current.lensSetup
-    soloMetaRef.current = {
+    return {
       app: 'MOCAM',
       version: APP_VERSION,
-      cam,
+      cam: nameRef.current,
       device: getDeviceId(),
-      clip: id,
+      clip,
+      group,
       platform: Platform.OS,
       model: (Platform.constants as any)?.Model ?? (Platform.constants as any)?.model ?? '',
       os: String(Platform.Version),
@@ -724,18 +752,140 @@ function CaptureScreen({
       fov: ls.fov,
       locked: lockedRef.current,
       beeps_ms: [],
+      paired: pairJoin ? 'suiveur' : masterRef.current ? 'maître' : undefined,
+      clock: pairJoin ? 'maître' : 'téléphone',
     }
-    await startAtRef.current(id, Date.now())
   }
 
-  const beep = useCallback(async () => {
+  const beep = async () => {
     try {
       const at = await playBeep()
       soloMetaRef.current?.beeps_ms?.push(at)
     } catch (e) {
       flash(t(`Bip impossible : ${String(e)}`, `Couldn't play the beep: ${String(e)}`))
     }
+  }
+
+  /** REC sur le maître (ou un téléphone seul) : tous les téléphones jumelés partent au même instant. */
+  const soloStart = async () => {
+    const m = masterRef.current
+    const at = Date.now() + (m && m.followers.size ? 800 : 0)
+    const d = new Date(at)
+    const p = (n: number) => String(n).padStart(2, '0')
+    const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+    const group = m ? `${getDeviceId()}_${stamp}` : undefined
+    const id = clipId(nameRef.current, at)
+    soloMetaRef.current = newSoloMeta(id, group)
+    m?.send({ t: 'rec', at, group })
+    if (beepTimer.current) clearTimeout(beepTimer.current)
+    // bip de synchro automatique, 2 s après le départ, joué par ce téléphone seulement
+    beepTimer.current = setTimeout(() => {
+      if (recorderRef.current?.isRecording && soloMetaRef.current?.clip === id) void beep()
+    }, at - Date.now() + 2000)
+    await startAtRef.current(id, at)
+  }
+
+  /** Stop sur le maître : bip de fin (synchro vérifiée une 2e fois), puis arrêt de tous. */
+  const soloStop = async () => {
+    if (beepTimer.current) clearTimeout(beepTimer.current)
+    const sm = soloMetaRef.current
+    if (sm && (sm.beeps_ms?.length ?? 0) > 0) {
+      await beep()
+      await new Promise((r) => setTimeout(r, 700))
+    }
+    masterRef.current?.send({ t: 'stop' })
+    await stopRef.current()
+  }
+
+  const soloToggle = useCallback(async () => {
+    if (soloBusy.current) return
+    soloBusy.current = true
+    try {
+      if (recorderRef.current?.isRecording) await soloStopRef.current()
+      else await soloStartRef.current()
+    } finally {
+      soloBusy.current = false
+    }
   }, [])
+  const soloStartRef = useRef(soloStart)
+  soloStartRef.current = soloStart
+  const soloStopRef = useRef(soloStop)
+  soloStopRef.current = soloStop
+
+  /** Ce téléphone devient maître : serveur de jumelage et QR code à scanner par les autres. */
+  const startPairing = async () => {
+    if (masterRef.current) {
+      setPairOpen(true)
+      return
+    }
+    const m = new PairMaster(nameRef.current, () => setFollowers([...m.followers.values()]))
+    try {
+      const pi = await m.start()
+      masterRef.current = m
+      setPairInfo(pi)
+      setPairOpen(true)
+    } catch (e) {
+      m.stop()
+      flash(
+        t(
+          `Jumelage impossible : ${String(e)}. Connectez les téléphones au même Wi-Fi, ou au partage de connexion de l'un d'eux.`,
+          `Pairing failed: ${String(e)}. Put the phones on the same Wi-Fi, or on one phone's hotspot.`,
+        ),
+      )
+    }
+  }
+  const stopPairing = () => {
+    masterRef.current?.stop()
+    masterRef.current = null
+    setPairInfo(null)
+    setFollowers([])
+    setPairOpen(false)
+  }
+  useEffect(() => () => masterRef.current?.stop(), [])
+
+  // téléphone suiveur : connexion au maître, ordres reçus
+  const onPairCommand = useCallback(async (m: PairMsg) => {
+    const f = followerRef.current
+    if (!f) return
+    if (m.t === 'rec') {
+      if (recorderRef.current?.isRecording || soloBusy.current) return
+      soloBusy.current = true
+      try {
+        const at = f.toLocal(Number(m.at))
+        const id = clipId(nameRef.current, at)
+        soloMetaRef.current = newSoloMeta(id, m.group ? String(m.group) : undefined)
+        await startAtRef.current(id, at)
+      } finally {
+        soloBusy.current = false
+      }
+    } else if (m.t === 'stop') {
+      await stopRef.current()
+    } else if (m.t === 'lock') {
+      if (m.on) await lockRef.current(true)
+      else await unlockRef.current()
+    }
+  }, [])
+  useEffect(() => {
+    if (!pairJoin) return
+    const f = new PairFollower(
+      pairJoin,
+      () => ({
+        t: 'hello',
+        name: nameRef.current,
+        device: getDeviceId(),
+        platform: Platform.OS,
+        model: (Platform.constants as any)?.Model ?? (Platform.constants as any)?.model ?? '',
+      }),
+      (m) => void onPairCommand(m),
+      (state, detail) => setFollow({ state, detail }),
+    )
+    followerRef.current = f
+    f.connect()
+    return () => {
+      f.close()
+      followerRef.current = null
+    }
+  }, [pairJoin, onPairCommand])
 
   /** Envoie une vidéo du mode autonome à MOCAM Studio, qui la range dans sa prise. */
   const sendClip = useCallback(async (c: LocalClip) => {
@@ -851,6 +1001,20 @@ function CaptureScreen({
     setLocked(false)
     clientRef.current?.send({ t: 'locked', ok: false })
   }, [])
+
+  const lockRef = useRef(lock)
+  lockRef.current = lock
+  const unlockRef = useRef(unlock)
+  unlockRef.current = unlock
+
+  // suiveur : état envoyé au maître (enregistre ou non) chaque seconde et à chaque changement
+  useEffect(() => {
+    if (!pairJoin) return
+    const send = () => followerRef.current?.send({ t: 'status', recording: !!recording, clip: recording?.take })
+    send()
+    const iv = setInterval(send, 1000)
+    return () => clearInterval(iv)
+  }, [pairJoin, recording])
 
   const applyPrefer60 = useCallback(
     (v: boolean) => {
@@ -1134,7 +1298,9 @@ function CaptureScreen({
       : null
 
   const recSecs = recording ? Math.max(0, (now - recording.since) / 1000) : 0
-  const connColor = solo ? '#5aa9ff' : conn.state === 'connected' ? '#3ddc84' : conn.state === 'error' ? '#ff5252' : '#ffb300'
+  const connColor = solo
+    ? role === 'follower' && follow.state !== 'connected' ? '#ffb300' : '#5aa9ff'
+    : conn.state === 'connected' ? '#3ddc84' : conn.state === 'error' ? '#ff5252' : '#ffb300'
 
   return (
     <View style={styles.full} onLayout={onLayout}>
@@ -1189,7 +1355,15 @@ function CaptureScreen({
         <Text style={styles.camName}>{settings.name}</Text>
         <Text style={styles.small}>
           {solo
-            ? t('mode autonome : les vidéos restent sur ce téléphone', 'standalone mode: videos stay on this phone')
+            ? role === 'follower'
+              ? follow.state === 'connected'
+                ? t(`suit ${follow.detail || pairJoin?.name || 'le maître'} · horloge calée à ${Math.round((followerRef.current?.rtt ?? 0) / 2)} ms près`,
+                    `following ${follow.detail || pairJoin?.name || 'the lead'} · clock matched within ${Math.round((followerRef.current?.rtt ?? 0) / 2)} ms`)
+                : t(`recherche du maître ${pairJoin?.name ?? ''}… (${follow.detail ?? ''})`, `looking for the lead ${pairJoin?.name ?? ''}… (${follow.detail ?? ''})`)
+              : role === 'master'
+                ? t(`maître · ${followers.length} téléphone(s) jumelé(s) : ${followers.map((f) => f.name + (f.recording ? ' ●' : '')).join(', ') || 'aucun'}`,
+                    `lead · ${followers.length} paired phone(s): ${followers.map((f) => f.name + (f.recording ? ' ●' : '')).join(', ') || 'none'}`)
+                : t('mode autonome : les vidéos restent sur ce téléphone', 'standalone mode: videos stay on this phone')
             : conn.state === 'connected' ? t('connecté à MOCAM Studio', 'connected to MOCAM Studio') : conn.detail ?? t('connexion…', 'connecting…')}
         </Text>
         <View style={{ flex: 1 }} />
@@ -1271,6 +1445,7 @@ function CaptureScreen({
           disabled={solo && !!recording}
           onPress={() => {
             void stop()
+            stopPairing()
             onDisconnect()
           }}
         >
@@ -1296,38 +1471,70 @@ function CaptureScreen({
       ) : null}
       {solo && !faceMode ? (
         <View style={[styles.soloSide, { right: 16 + insets.right }]} pointerEvents="box-none">
-          <Pressable
-            accessibilityLabel={recording ? t("Arrêter l'enregistrement", 'Stop recording') : t('Enregistrer', 'Record')}
-            onPress={() => void soloToggle()}
-            style={styles.faceRec}
-          >
-            <View style={recording ? styles.faceRecStop : styles.faceRecDot} />
-          </Pressable>
-          <Pressable
-            accessibilityLabel={t('Jouer le bip de synchro', 'Play the sync beep')}
-            onPress={() => void beep()}
-            style={styles.beepBtn}
-          >
-            <Text style={styles.beepText}>{t('Bip', 'Beep')}</Text>
-          </Pressable>
-          <Pressable
-            onPress={() => void (locked ? unlock() : lock(true))}
-            style={[styles.smallBtn, locked ? styles.faceOn : null, { backgroundColor: '#0008' }]}
-          >
-            <Text style={styles.smallBtnText}>{locked ? t('Expo bloquée', 'Exposure locked') : t("Bloquer l'expo", 'Lock exposure')}</Text>
-          </Pressable>
+          {role === 'follower' && follow.state === 'connected' ? (
+            // suiveur : c'est le maître qui lance et arrête
+            <View style={[styles.faceRec, { borderColor: recording ? '#ff3b30' : '#5aa9ff' }]}>
+              <Text style={styles.beepText}>{recording ? 'REC' : t('Prêt', 'Ready')}</Text>
+            </View>
+          ) : (
+            <Pressable
+              accessibilityLabel={recording ? t("Arrêter l'enregistrement", 'Stop recording') : t('Enregistrer', 'Record')}
+              onPress={() => void soloToggle()}
+              style={styles.faceRec}
+            >
+              <View style={recording ? styles.faceRecStop : styles.faceRecDot} />
+            </Pressable>
+          )}
+          {role !== 'follower' ? (
+            <Pressable
+              disabled={!!recording}
+              onPress={() => void startPairing()}
+              style={[styles.smallBtn, role === 'master' ? styles.faceOn : null, { backgroundColor: '#0008' }, recording ? { opacity: 0.4 } : null]}
+            >
+              <Text style={styles.smallBtnText}>
+                {role === 'master'
+                  ? t(`Jumelés : ${followers.length}`, `Paired: ${followers.length}`)
+                  : t('Jumeler', 'Pair')}
+              </Text>
+            </Pressable>
+          ) : null}
+          {role !== 'follower' ? (
+            <Pressable
+              onPress={() => {
+                masterRef.current?.send({ t: 'lock', on: !locked })
+                void (locked ? unlock() : lock(true))
+              }}
+              style={[styles.smallBtn, locked ? styles.faceOn : null, { backgroundColor: '#0008' }]}
+            >
+              <Text style={styles.smallBtnText}>{locked ? t('Expo bloquée', 'Exposure locked') : t("Bloquer l'expo", 'Lock exposure')}</Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
-      {solo && !recording && !clipsOpen && clips.length === 0 ? (
+      {solo && !recording && !clipsOpen && !pairOpen && clips.length === 0 ? (
         <View style={[styles.soloHelp, { left: 16 + insets.left }]} pointerEvents="none">
           <Text style={styles.soloHelpTitle}>{t('Filmer sans PC', 'Filming without a PC')}</Text>
           <Text style={styles.small}>
-            {t(
-              "1. Lancez REC sur chaque téléphone.\n2. Appuyez sur Bip sur UN seul téléphone : tous l'entendent, c'est la synchro.\n3. Jouez la scène, re-Bip juste avant la fin, puis Stop partout.\n4. Plus tard, connectez chaque téléphone à MOCAM Studio et envoyez ses vidéos : celles filmées ensemble forment une prise.",
-              '1. Start REC on every phone.\n2. Press Beep on ONE phone only: they all hear it, that is the sync.\n3. Act the scene, Beep again just before the end, then Stop everywhere.\n4. Later, connect each phone to MOCAM Studio and send its videos: those filmed together make one take.',
-            )}
+            {role === 'follower'
+              ? t(
+                  "Ce téléphone suit le maître : il filme quand le maître lance REC et s'arrête avec lui. Placez-le, puis ne touchez plus à rien.",
+                  'This phone follows the lead phone: it films when the lead starts REC and stops with it. Place it, then leave it alone.',
+                )
+              : t(
+                  "1. Touchez Jumeler : ce téléphone devient le maître et affiche un QR code.\n2. Sur chaque autre téléphone : écran de connexion de MOCAM, scannez ce QR code (même Wi-Fi, ou partage de connexion du maître).\n3. REC ici : tous les téléphones filment ensemble. Le bip de synchro part tout seul 2 s après, et juste avant l'arrêt.\n4. Plus tard, connectez chaque téléphone à MOCAM Studio et envoyez ses vidéos : celles filmées ensemble forment une prise.",
+                  '1. Tap Pair: this phone becomes the lead and shows a QR code.\n2. On each other phone: MOCAM connection screen, scan that QR code (same Wi-Fi, or the lead phone’s hotspot).\n3. REC here: every phone films together. The sync beep plays by itself 2 s later, and just before the stop.\n4. Later, connect each phone to MOCAM Studio and send its videos: those filmed together make one take.',
+                )}
           </Text>
         </View>
+      ) : null}
+      {pairOpen && pairInfo ? (
+        <PairPanel
+          info={pairInfo}
+          followers={followers}
+          insets={insets}
+          onClose={() => setPairOpen(false)}
+          onStop={stopPairing}
+        />
       ) : null}
       {clipsOpen ? (
         <ClipsPanel
@@ -1444,6 +1651,92 @@ function recordedArea(
 }
 
 // ============================================================================ UI
+
+// ============================================================================ jumelage (maître)
+
+function QrCode({ value, size }: { value: string; size: number }) {
+  const rows = useMemo(() => {
+    const q = qrcode(0, 'M')
+    q.addData(value)
+    q.make()
+    const n = q.getModuleCount()
+    const out: [number, number][][] = []
+    for (let r = 0; r < n; r++) {
+      // modules noirs regroupés par segments, pour dessiner peu de vues
+      const segs: [number, number][] = []
+      let c = 0
+      while (c < n) {
+        if (q.isDark(r, c)) {
+          const c0 = c
+          while (c < n && q.isDark(r, c)) c++
+          segs.push([c0, c - c0])
+        } else c++
+      }
+      out.push(segs)
+    }
+    return { n, out }
+  }, [value])
+  const cell = Math.floor(size / (rows.n + 8))
+  const pad = cell * 4
+  return (
+    <View style={{ width: cell * rows.n + pad * 2, height: cell * rows.n + pad * 2, backgroundColor: '#fff', padding: pad }}>
+      {rows.out.map((segs, r) =>
+        segs.map(([c0, len]) => (
+          <View key={`${r}-${c0}`} style={{ position: 'absolute', left: pad + c0 * cell, top: pad + r * cell, width: len * cell, height: cell, backgroundColor: '#000' }} />
+        )),
+      )}
+    </View>
+  )
+}
+
+function PairPanel({
+  info,
+  followers,
+  insets,
+  onClose,
+  onStop,
+}: {
+  info: PairInfo
+  followers: Follower[]
+  insets: { left: number; right: number; top: number; bottom: number }
+  onClose: () => void
+  onStop: () => void
+}) {
+  const { height } = useWindowDimensions()
+  return (
+    <View style={[styles.panel, styles.row, { paddingTop: 12 + insets.top, paddingLeft: 16 + insets.left, paddingRight: 16 + insets.right, paddingBottom: 12 + insets.bottom, gap: 20, alignItems: 'center' }]}>
+      <QrCode value={pairQrValue(info)} size={Math.min(height - 40 - insets.top - insets.bottom, 340)} />
+      <View style={{ flex: 1, gap: 8 }}>
+        <Text style={styles.panelTitle}>{t('Ce téléphone est le maître', 'This phone is the lead')}</Text>
+        <Text style={styles.small}>
+          {t(
+            "Sur chaque autre téléphone (iPhone ou Android) : ouvrez MOCAM et scannez ce QR code depuis l'écran de connexion. Les téléphones doivent être sur le même Wi-Fi, ou sur le partage de connexion de ce téléphone.",
+            'On each other phone (iPhone or Android): open MOCAM and scan this QR code from the connection screen. The phones must be on the same Wi-Fi, or on this phone’s hotspot.',
+          )}
+        </Text>
+        <Text style={styles.small}>{`${info.hosts.join(', ')} : ${info.port}`}</Text>
+        <Text style={[styles.clipName, { marginTop: 6 }]}>
+          {followers.length
+            ? t(`Jumelés (${followers.length})`, `Paired (${followers.length})`)
+            : t('En attente des autres téléphones…', 'Waiting for the other phones…')}
+        </Text>
+        {followers.map((f) => (
+          <Text key={f.id} style={styles.small}>
+            {`• ${f.name}  (${f.platform === 'ios' ? 'iPhone' : f.platform === 'android' ? 'Android' : f.platform}${f.model ? ' ' + f.model : ''})${f.recording ? '  ● REC' : ''}`}
+          </Text>
+        ))}
+        <View style={{ flexDirection: 'row', gap: 10, marginTop: 10 }}>
+          <Pressable onPress={onClose} style={[styles.smallBtn, styles.faceOn]}>
+            <Text style={styles.smallBtnText}>{t('Fermer', 'Close')}</Text>
+          </Pressable>
+          <Pressable onPress={onStop} style={styles.smallBtn}>
+            <Text style={styles.smallBtnText}>{t('Arrêter le jumelage', 'Stop pairing')}</Text>
+          </Pressable>
+        </View>
+      </View>
+    </View>
+  )
+}
 
 // ============================================================================ vidéos du mode autonome
 

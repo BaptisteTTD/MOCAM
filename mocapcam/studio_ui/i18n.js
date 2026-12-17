@@ -7,6 +7,7 @@ window.MOCAM_I18N = {
 exact: {
   // ------------------------------------------------------------ mode autonome : import des vidéos
   'Importer des vidéos…': 'Import videos…',
+  "  téléphones jumelés : départs notés sur l'horloge du téléphone maître": "  paired phones: start times taken on the lead phone's clock",
   'Vidéos filmées en mode autonome : sélectionnez-les toutes, avec leurs fichiers .json. Celles filmées en même temps forment une prise.':
     'Videos shot in standalone mode: select them all, with their .json files. Those shot at the same time make one take.',
   'Choisissez des vidéos MP4 ou MOV': 'Choose MP4 or MOV videos',
