@@ -345,7 +345,7 @@ function setLang(l) { try { localStorage.setItem('mocam-lang', l); } catch (e) {
     <div class="slate" id="slate">
       <div class="row2">
         <label class="field"><span>Nom de la prise</span><input class="input" id="takeName" autocomplete="off"></label>
-        <label class="field"><span>Taille de l'acteur</span><span class="unit" data-unit="cm"><input class="input" id="actorH" type="number" min="50" max="260" step="1" placeholder="178"></span></label>
+        <label class="field" id="actorHField"><span>Taille de l'acteur</span><span class="unit" data-unit="cm"><input class="input" id="actorH" type="number" min="50" max="260" step="1" placeholder="178"></span></label>
       </div>
       <label class="field"><span>Personnes filmées</span>
         <select class="input" id="actorsSel">
@@ -353,6 +353,17 @@ function setLang(l) { try { localStorage.setItem('mocam-lang', l); } catch (e) {
           <option value="2">2 personnes (bêta)</option>
         </select>
       </label>
+      <div id="actorsBox" style="display:none;gap:8px">
+        <div class="row2">
+          <label class="field"><span>Acteur 1</span><input class="input" id="actor1Name" autocomplete="off" maxlength="40" placeholder="Acteur 1"></label>
+          <label class="field"><span>Taille</span><span class="unit" data-unit="cm"><input class="input" id="actor1H" type="number" min="50" max="260" step="1" placeholder="178"></span></label>
+        </div>
+        <div class="row2">
+          <label class="field"><span>Acteur 2</span><input class="input" id="actor2Name" autocomplete="off" maxlength="40" placeholder="Acteur 2"></label>
+          <label class="field"><span>Taille</span><span class="unit" data-unit="cm"><input class="input" id="actor2H" type="number" min="50" max="260" step="1" placeholder="165"></span></label>
+        </div>
+        <p class="hint" style="margin:0">Chaque acteur est reconnu à sa taille : indiquez des tailles exactes (au moins 4 cm d'écart).</p>
+      </div>
       <div class="timecode" id="timer">00:00.0</div>
       <div id="recArea"></div>
       <div id="uploads"></div>
@@ -511,7 +522,7 @@ function setLang(l) { try { localStorage.setItem('mocam-lang', l); } catch (e) {
 <script>
 let ws, S = null, serverDelta = 0, takeTyped = false, selTake = null, logText = '';
 const autoAnimated = new Set();   // prises où le personnage par défaut a été lancé automatiquement
-const UI_VERSION = '1.19.0-beta.1';   // doit correspondre à STUDIO_VERSION (studio_server.py)
+const UI_VERSION = '1.19.0-beta.2';   // doit correspondre à STUDIO_VERSION (studio_server.py)
 function newerVersion(a, b) {
   const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
   for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
@@ -604,6 +615,20 @@ let hTimer;
 $('actorH').addEventListener('input', () => { clearTimeout(hTimer); hTimer = setTimeout(saveHeight, 700); });
 $('actorH').addEventListener('change', saveHeight);
 $('actorsSel').onchange = (e) => send({ a: 'actors', value: +e.target.value });
+// capture à deux : noms et tailles des deux acteurs
+const debounce = (fn, ms = 700) => { let tm; return () => { clearTimeout(tm); tm = setTimeout(fn, ms); }; };
+function saveH(id, action) {
+  const v = $(id).value.trim();
+  if (v === '' || (+v >= 50 && +v <= 260)) send({ a: action, cm: v === '' ? null : +v });
+}
+for (const [id, action] of [['actor1H', 'actor_height'], ['actor2H', 'actor2_height']]) {
+  const f = () => saveH(id, action);
+  $(id).addEventListener('input', debounce(f)); $(id).addEventListener('change', f);
+}
+for (const [id, n] of [['actor1Name', 1], ['actor2Name', 2]]) {
+  const f = () => send({ a: 'actor_name', n, value: $(id).value });
+  $(id).addEventListener('input', debounce(f)); $(id).addEventListener('change', f);
+}
 function saveHeight() {
   const v = $('actorH').value.trim();
   if (v === '' || (+v >= 50 && +v <= 260)) send({ a: 'actor_height', cm: v === '' ? null : +v });
@@ -741,6 +766,10 @@ function renderShoot() {
   $('takeName').disabled = recording || st === 'stopping';
   if (document.activeElement !== $('actorH')) $('actorH').value = S.actor_height_cm ?? '';
   if (document.activeElement !== $('actorsSel')) $('actorsSel').value = String(S.actors || 1);
+  const two = (S.actors || 1) > 1;
+  $('actorsBox').style.display = two ? 'grid' : 'none'; $('actorHField').style.visibility = two ? 'hidden' : '';
+  for (const [id, v] of [['actor1H', S.actor_height_cm], ['actor2H', S.actor2_height_cm], ['actor1Name', S.actor_name], ['actor2Name', S.actor2_name]])
+    if (document.activeElement !== $(id)) $(id).value = v ?? '';
   $('recArea').innerHTML = recording
     ? `<button class="recbtn stop" onclick="send({a:'stop'})">Arrêter</button>`
     : `<button class="recbtn" ${cams.length && st !== 'stopping' ? '' : 'disabled'} onclick="record()">${st === 'stopping' ? 'Envoi des vidéos…' : 'Enregistrer'}</button>`;
@@ -862,6 +891,9 @@ function renderTakeDetail(force) {
   }
   const stepsHtml = running && P.kind === 'traiter' ? `<div class="steps">${STEPS.map((s, i) => `<div class="step ${i + 1 < P.step ? 'done' : i + 1 === P.step ? 'cur' : ''}"><span class="n">${i + 1}</span><span>${s}</span></div>`).join('')}</div>` : '';
   const hVal = t.height_cm ?? '';
+  // capture à deux : prise traitée à deux, ou pas encore traitée alors que le Studio est réglé sur deux
+  const two = (t.actors || 1) > 1 || (!t.processed && (S.actors || 1) > 1);
+  const names = t.names || ['Acteur 1', 'Acteur 2'];
   if (!takeView || takeView.take !== t.name) takeView = { take: t.name, mode: t.preview ? '3d' : 'videos' };
   const vmode = t.videos.length ? takeView.mode : '3d';
   box.innerHTML = `
@@ -890,7 +922,7 @@ function renderTakeDetail(force) {
       <div style="display:grid;gap:18px">
         <div class="panel">
           <div class="side-h">Traitement</div>
-          ${running ? (P.kind === 'traiter' ? `<div class="hint">En cours${P.step ? ` : étape ${P.step} sur 6` : '…'} — vous pouvez filmer pendant ce temps.</div>${stepsHtml}` : `<div>${esc(P.label)}…</div>`) : queued ? '<div class="hint">En attente d\'un autre traitement…</div>' : t.processed ? `<div class="ok-t">Prise traitée${t.measured_cm ? `, acteur de ${fr(t.measured_cm, 0)} cm` : ''}</div>` : `<div class="hint">${t.videos.length < 2 ? 'Il faut les vidéos d\'au moins deux caméras.' : 'Compte 5 à 8 minutes par prise. Vous pouvez filmer pendant ce temps.'}</div>`}
+          ${running ? (P.kind === 'traiter' ? `<div class="hint">En cours${P.step ? ` : étape ${P.step} sur 6` : '…'} — vous pouvez filmer pendant ce temps.</div>${stepsHtml}` : `<div>${esc(P.label)}…</div>`) : queued ? '<div class="hint">En attente d\'un autre traitement…</div>' : t.processed ? `<div class="ok-t">Prise traitée${(t.actors || 1) > 1 ? ` : ${esc(names[0])}${t.measured_cm ? ` ${fr(t.measured_cm, 0)} cm` : ''}, ${esc(names[1])}${t.measured2_cm ? ` ${fr(t.measured2_cm, 0)} cm` : ''}` : t.measured_cm ? `, acteur de ${fr(t.measured_cm, 0)} cm` : ''}</div>` : `<div class="hint">${t.videos.length < 2 ? 'Il faut les vidéos d\'au moins deux caméras.' : 'Compte 5 à 8 minutes par prise. Vous pouvez filmer pendant ce temps.'}</div>`}
           <div class="row" style="align-items:center"><span class="hint" style="min-width:120px">Images/s du FBX</span><span class="seg">${[24, 30, 60].map(v => `<button aria-pressed="${t.export_fps === v}" ${busy ? 'disabled' : ''} onclick="send({a:'take_fps',take:'${esc(t.name)}',fps:${v}})">${v}</button>`).join('')}</span></div>
           ${t.processed ? '<p class="hint" style="margin:0">Changer la cadence refait les FBX en quelques secondes, sans retraiter.</p>' : ''}
           <div class="row">
@@ -899,17 +931,21 @@ function renderTakeDetail(force) {
           </div>
         </div>
         <div class="panel">
-          <div class="side-h">Taille de l'acteur</div>
+          <div class="side-h">${two ? 'Taille des acteurs' : 'Taille de l\'acteur'}</div>
           <div class="row">
-            <label class="field" style="width:140px"><span>Taille réelle</span><span class="unit" data-unit="cm"><input class="input" id="takeH" type="number" min="50" max="260" value="${esc(hVal)}" placeholder="${esc(S.actor_height_cm ?? '178')}"></span></label>
+            <label class="field" style="width:140px"><span>${two ? esc(names[0]) : 'Taille réelle'}</span><span class="unit" data-unit="cm"><input class="input" id="takeH" type="number" min="50" max="260" value="${esc(hVal)}" placeholder="${esc(S.actor_height_cm ?? '178')}"></span></label>
             <button class="btn" ${busy ? 'disabled' : ''} onclick="applyTakeHeight('${esc(t.name)}')">${t.processed ? 'Appliquer' : 'Enregistrer'}</button>
           </div>
+          ${two ? `<div class="row">
+            <label class="field" style="width:140px"><span>${esc(names[1])}</span><span class="unit" data-unit="cm"><input class="input" id="takeH2" type="number" min="50" max="260" value="${esc(t.height2_cm ?? '')}" placeholder="${esc(S.actor2_height_cm ?? '165')}"></span></label>
+            <button class="btn" ${busy ? 'disabled' : ''} onclick="applyTakeHeight('${esc(t.name)}', 2)">${t.processed ? 'Appliquer' : 'Enregistrer'}</button>
+          </div>` : ''}
           <p class="hint">${t.processed ? 'Remet le squelette et les FBX à cette taille en quelques secondes, sans refaire le traitement.' : 'Utilisée au traitement de cette prise.'}</p>
         </div>
         <div class="panel">
           <div class="side-h">Fichiers</div>
           <div class="files">
-            ${t.fbx ? `<div class="file"><span class="ext">FBX</span><span>${esc(t.name)}.fbx — squelette seul (rig Mixamo, sans maillage)</span></div>` + ((t.actors || 1) > 1 ? `<div class="file"><span class="ext">FBX</span><span>${esc(t.name)}_acteur2.fbx — 2e acteur (bêta), à sa place dans la pièce</span></div>` : '') : '<div class="hint">Le FBX (rig Mixamo animé) est créé à la fin du traitement.</div>'}
+            ${t.fbx ? `<div class="file"><span class="ext">FBX</span><span>${esc(t.name)}.fbx — squelette seul (rig Mixamo, sans maillage)</span></div>` + ((t.actors || 1) > 1 ? `<div class="file"><span class="ext">FBX</span><span>${esc(t.name)}_acteur2.fbx — ${esc(names[1])} (bêta), à sa place dans la pièce</span></div>` : '') : '<div class="hint">Le FBX (rig Mixamo animé) est créé à la fin du traitement.</div>'}
             ${animated.map(c => `<div class="file"><span class="ext">FBX</span><span>${esc(t.name)}_${esc(c.id)}.fbx — ${esc(c.name)} animé</span></div>`).join('')}
           </div>
           <div class="row">
@@ -937,10 +973,10 @@ function renderTakeDetail(force) {
   else if (nv && !nv.hidden) loadTakeVideos(nv);
   window.mcViewer.show(t.preview && viewerSel.id ? { ...viewerSel, actors: t.actors || 1 } : null);
 }
-function applyTakeHeight(take) {
-  const v = +$('takeH').value;
+function applyTakeHeight(take, actor = 1) {
+  const v = +$(actor === 2 ? 'takeH2' : 'takeH').value;
   if (!(v >= 50 && v <= 260)) { toast('Indiquez la taille en cm, entre 50 et 260', 'error'); return; }
-  send({ a: 'take_height', take, cm: v });
+  send({ a: 'take_height', take, cm: v, actor });
 }
 window.addEventListener('mc-page', () => { if (S && $('pTakes').classList.contains('on')) renderTakeDetail(true); });
 function pickViewer(take, id) { viewerSel = { take, id, auto: false }; renderTakeDetail(true); }

@@ -253,10 +253,11 @@ def rig_height(X):
     return seg["shin"] + seg["thigh"] + torso + neck + 0.24 * sc
 
 
-def target_height_m(cfg, meta):
-    """Taille indiquée pour l'acteur (take.json de la prise, sinon studio.json), en m."""
+def target_height_m(cfg, meta, key="actor_height_cm"):
+    """Taille indiquée pour l'acteur (take.json de la prise, sinon studio.json), en m.
+    key : "actor2_height_cm" pour le 2e acteur d'une capture à deux."""
     for src in (meta or {}, cfg):
-        v = src.get("actor_height_cm")
+        v = src.get(key)
         try:
             v = float(v)
         except (TypeError, ValueError):
@@ -264,6 +265,32 @@ def target_height_m(cfg, meta):
         if 50 <= v <= 260:
             return v / 100.0
     return None
+
+
+def actor_name(cfg, meta, n):
+    """Nom donné à l'acteur n (1 ou 2), sinon « Acteur n »."""
+    key = "actor_name" if n == 1 else "actor2_name"
+    for src in (meta or {}, cfg or {}):
+        v = str(src.get(key) or "").strip()
+        if v:
+            return v
+    return f"Acteur {n}"
+
+
+def scale_actor(X, k):
+    """Met un acteur à l'échelle k autour de sa propre position au sol, image par image (le
+    trajet dans la pièce et les pieds au sol ne changent pas, seule la taille du corps change)."""
+    if abs(k - 1.0) < 1e-9:
+        return X
+    X = np.asarray(X, float)
+    hips = (X[:, INDEX["l_hip"]] + X[:, INDEX["r_hip"]]) / 2
+    ok = np.isfinite(hips).all(1)
+    root = np.zeros((X.shape[0], 3))
+    if ok.any():
+        idx = np.where(ok)[0]
+        for a in (0, 1):
+            root[:, a] = np.interp(np.arange(X.shape[0]), idx, hips[idx, a])
+    return root[:, None] + k * (X - root[:, None])
 
 
 def scale_world(X, cams, vol, s):
@@ -399,6 +426,52 @@ def compute_delays(norm_videos, manual=None, take_meta=None, log=print):
             log("  ATTENTION : synchro audio peu fiable. Faites un clap net au début, "
                 "ou indiquez le décalage avec --decalage.")
     return delays
+
+
+def _two_actor_heights(Xa, Xb, cfg, meta, log):
+    """Capture à deux : reconnaît chaque acteur à sa taille (le plus grand avec la plus grande
+    taille saisie), met la scène à l'échelle moyenne des deux, puis chaque corps à sa taille exacte.
+    Renvoie (X acteur 1, X acteur 2, stats)."""
+    t1 = target_height_m(cfg, meta)
+    t2 = target_height_m(cfg, meta, "actor2_height_cm")
+    n1, n2 = actor_name(cfg, meta, 1), actor_name(cfg, meta, 2)
+    ha, hb = rig_height(Xa), rig_height(Xb)
+    st = {}
+    if ha and hb:
+        log(f"  tailles mesurées : {ha * 100:.0f} cm et {hb * 100:.0f} cm")
+    if ha and hb and t1 and t2:
+        keep = abs(np.log(ha / t1)) + abs(np.log(hb / t2))
+        swap = abs(np.log(hb / t1)) + abs(np.log(ha / t2))
+        if swap < keep:
+            Xa, Xb, ha, hb = Xb, Xa, hb, ha
+        if abs(t1 - t2) < 0.04:
+            log(f"  ATTENTION : {n1} et {n2} ont presque la même taille : impossible de savoir qui est qui"
+                " (vérifiez les deux FBX).")
+        else:
+            log(f"  {n1} ({t1 * 100:.0f} cm) et {n2} ({t2 * 100:.0f} cm) reconnus à leur taille")
+    elif not (t1 and t2):
+        log("  tailles des deux acteurs non indiquées : ordre des acteurs au hasard, échelle des boules gardée")
+    pairs = [(t, h) for t, h in ((t1, ha), (t2, hb)) if t and h]
+    if pairs:
+        s = float(np.exp(np.mean([np.log(t / h) for t, h in pairs])))    # échelle de la scène
+        if abs(s - 1) > 0.15:
+            log(f"  ATTENTION : écart de {abs(s - 1) * 100:.0f} % entre les boules et les tailles saisies")
+        # une seule échelle pour la pièce (positions, trajets), puis chaque corps à sa taille
+        Xa, Xb = Xa * s, Xb * s
+        st["scale_applied"] = s
+        for (t, X, nm, key) in ((t1, Xa, n1, "a"), (t2, Xb, n2, "b")):
+            h = rig_height(X)
+            if t and h:
+                X2 = scale_actor(X, t / h)
+                if key == "a":
+                    Xa = X2
+                else:
+                    Xb = X2
+                log(f"  {nm} : {rig_height(X2) * 100:.0f} cm (indiquée)")
+        st["_scale_world"] = s
+    st["actor_name"], st["actor2_name"] = n1, n2
+    st["actor2_height_m"] = rig_height(Xb)
+    return Xa, Xb, st
 
 
 def _standalone_delays(names, audio, take_meta, log):
@@ -710,6 +783,53 @@ def export_skeleton_fbx(take_dir, mocap_json, export_fps=None, blender=None, log
                       root_mode=root_mode_for(take_dir), log=log)
 
 
+def _rescale_actor(take_dir, height_cm, actor, blender, log, studio_dir):
+    name = os.path.basename(os.path.normpath(take_dir))
+    path = os.path.join(take_dir, "mocapcam", f"{name}{ACTOR2 if actor == 2 else ''}.mocap.json")
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    X = _load_positions(data)
+    h = rig_height(X)
+    if h is None:
+        raise RuntimeError("squelette incomplet : taille impossible à mesurer")
+    X = scale_actor(X, height_cm / 100.0 / h)
+    data["positions"] = [[None if not np.isfinite(p).all() else [round(float(v), 4) for v in p]
+                          for p in frame] for frame in X]
+    st = data.setdefault("stats", {})
+    st["actor_height_m"] = rig_height(X)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, separators=(",", ":"), default=_jsonable)
+    key = "actor_height_cm" if actor == 1 else "actor2_height_cm"
+    meta_path = os.path.join(take_dir, "take.json")
+    meta = load_take_meta(take_dir) or {}
+    meta[key] = round(height_cm, 1)
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+    rp = os.path.join(take_dir, "mocapcam", "rapport.json")
+    if os.path.exists(rp):
+        try:
+            with open(rp, encoding="utf-8") as f:
+                rep = json.load(f)
+            rep["actor_height_m" if actor == 1 else "actor2_height_m"] = rig_height(X)
+            with open(rp, "w", encoding="utf-8") as f:
+                json.dump(rep, f, indent=2, ensure_ascii=False, default=_jsonable)
+        except (OSError, ValueError):
+            pass
+    cfg = load_studio(studio_dir) if studio_dir else {}
+    log(f"{name} : {actor_name(cfg, meta, actor)} mis(e) à {height_cm:.0f} cm")
+    out = path
+    if blender is not False:
+        bl = blender or cfg.get("blender") or None
+        out = export_skeleton_fbx(take_dir, os.path.join(take_dir, "mocapcam", f"{name}.mocap.json"),
+                                  take_export_fps(take_dir, cfg), blender=bl, log=log) or path
+        for cid in (_animated_characters(take_dir, studio_dir) if studio_dir else []):
+            try:
+                animate_character(take_dir, studio_dir, cid, log=log, blender=bl)
+            except (RuntimeError, FileNotFoundError) as e:
+                log(f"  {cid} : {e}")
+    return out
+
+
 def set_export_fps(take_dir, fps, studio_dir=None, blender=None, log=print):
     """Change la cadence des FBX d'une prise : enregistrée dans take.json ; si la prise est déjà
     traitée, son FBX et ceux des personnages animés sont refaits, sans retraiter."""
@@ -738,9 +858,10 @@ def set_export_fps(take_dir, fps, studio_dir=None, blender=None, log=print):
     return out
 
 
-def rescale_take(take_dir, height_cm, blender=None, log=print, studio_dir=None):
+def rescale_take(take_dir, height_cm, blender=None, log=print, studio_dir=None, actor=1):
     """Met une prise déjà traitée à la taille indiquée (cm), sans refaire le traitement,
-    puis recrée son FBX. Retourne le chemin du FBX (ou de la capture si pas de Blender)."""
+    puis recrée son FBX. Retourne le chemin du FBX (ou de la capture si pas de Blender).
+    Capture à deux : actor (1 ou 2) choisit l'acteur ; seul son corps change de taille."""
     name = os.path.basename(os.path.normpath(take_dir))
     path = os.path.join(take_dir, "mocapcam", f"{name}.mocap.json")
     if not os.path.exists(path):
@@ -748,6 +869,8 @@ def rescale_take(take_dir, height_cm, blender=None, log=print, studio_dir=None):
     height_cm = float(height_cm)
     if not 50 <= height_cm <= 260:
         raise ValueError("taille entre 50 et 260 cm")
+    if len(take_actors(take_dir)) > 1:
+        return _rescale_actor(take_dir, height_cm, int(actor), blender, log, studio_dir)
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     X = _load_positions(data)
@@ -938,12 +1061,13 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
     target = target_height_m(cfg, meta)
     stats["actor_height_raw_m"] = h
     if second is not None:
-        # deux acteurs : l'échelle des boules au sol est gardée (une seule taille saisie,
-        # on ne sait pas à quel acteur elle correspond)
-        h2 = rig_height(X2)
-        log(f"  tailles mesurées : acteur 1 {h * 100:.0f} cm, acteur 2 "
-            + (f"{h2 * 100:.0f} cm" if h2 else "?") if h else "  tailles : squelette incomplet")
-        target = None
+        X, X2, stats2_extra = _two_actor_heights(X, X2, cfg, meta, log)
+        sw = stats2_extra.pop("_scale_world", None)
+        if sw:                       # caméras et volume à la même échelle que les acteurs
+            _, cams, vol = scale_world(np.zeros((1, 1, 3)), cams, vol, sw)
+        stats.update(stats2_extra)
+        target = None                # échelle déjà appliquée, acteur par acteur
+        h = rig_height(X)
         X = np.concatenate([X, X2], axis=1)       # transformés ensemble (même scène)
     if h is not None and target is not None:
         s = target / h
@@ -951,7 +1075,7 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
         stats["scale_applied"] = s
         h = rig_height(X)
         log(f"  taille de l'acteur : {h * 100:.0f} cm (indiquée), mise à l'échelle × {s:.3f}")
-    elif h is not None:
+    elif h is not None and second is None:
         log(f"  taille de l'acteur mesurée : {h * 100:.0f} cm (aucune taille indiquée)")
         if not 1.35 <= h <= 2.15:
             log("  ATTENTION : taille peu plausible. Indiquez la taille de l'acteur en cm dans "
@@ -977,11 +1101,14 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
     if second is not None:
         X, X2 = X[:, :nj], X[:, nj:]
         stats["actors"] = 2
+        ok1 = np.isfinite(X[..., 0])                 # acteur 1 (ordre fixé par les tailles)
+        stats["coverage_body"], stats["coverage_hands"] = float(ok1[:, :23].mean()), float(ok1[:, 91:].mean())
         st2 = dict(stats, actor=2, coverage_body=float(np.isfinite(X2[..., 0])[:, :23].mean()),
                    coverage_hands=float(np.isfinite(X2[..., 0])[:, 91:].mean()), actor_height_m=rig_height(X2),
                    reconstruction=second[1])
         export_motion(p2, X2, fps, cams, cfg, vol, st2)
-        log(f"  2e acteur : couverture corps {st2['coverage_body'] * 100:.0f} % -> {name}{ACTOR2}.fbx")
+        log(f"  {stats.get('actor2_name', '2e acteur')} : couverture corps {st2['coverage_body'] * 100:.0f} %"
+            f" -> {name}{ACTOR2}.fbx")
     else:
         import glob                  # restes d'un traitement à deux acteurs
         for f in [p2] + glob.glob(os.path.join(glob.escape(take_dir), f"{glob.escape(name)}{ACTOR2}*.fbx")) \

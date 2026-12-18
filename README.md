@@ -286,15 +286,17 @@ et leurs fichiers `.json`.
 
 ### Deux personnes en même temps (bêta)
 
-Dans **Tournage**, choisissez **Personnes filmées : 2 personnes (bêta)** avant de traiter. Le Studio
-reconstruit le premier acteur, retire ses détections, puis cherche le second. La prise donne deux
-FBX : `<prise>.fbx` et `<prise>_acteur2.fbx`, chacun à sa place dans la pièce (les deux animations
-démarrent à la même image ; importez-les ensemble dans Blender). Le personnage par défaut est animé
-pour les deux, et l'aperçu 3D les montre côte à côte.
+Dans **Tournage**, choisissez **Personnes filmées : 2 personnes (bêta)**, puis donnez à chaque acteur
+son nom et sa taille. Le Studio reconnaît chacun à sa taille (indiquez des tailles exactes, avec au
+moins 4 cm d'écart), met la scène à l'échelle, puis chaque squelette à sa taille. La prise donne
+deux FBX : `<prise>.fbx` (acteur 1) et `<prise>_acteur2.fbx` (acteur 2), calés sur les mêmes images
+et chacun à sa place dans la pièce : importez-les ensemble dans Blender. Le personnage par défaut est
+animé pour les deux, et l'aperçu 3D les montre ensemble. Dans **Prises**, la taille de chaque acteur
+se corrige après coup, sans retraiter.
 
-Limites de la bêta : l'ordre des acteurs (1 ou 2) n'est pas choisi ; la taille saisie n'est pas
-appliquée (l'échelle vient des boules) ; quand les acteurs se cachent l'un l'autre pour une caméra,
-quelques images peuvent être fausses. Trois caméras ou plus aident beaucoup.
+Limites de la bêta : deux acteurs de même taille ne peuvent pas être distingués ; quand ils se
+cachent l'un l'autre pour une caméra, quelques images peuvent être fausses. Trois caméras ou plus
+aident beaucoup.
 
 ---
 

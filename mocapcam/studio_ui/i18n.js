@@ -8,7 +8,10 @@ exact: {
   // ------------------------------------------------------------ mode autonome : import des vidéos
   'Importer des vidéos…': 'Import videos…',
   // ------------------------------------------------------------ capture à deux personnes (bêta)
-  'Personnes filmées': 'People filmed', '1 personne': '1 person', '2 personnes (bêta)': '2 people (beta)',
+  'Personnes filmées': 'People filmed', 'Acteur 1': 'Actor 1', 'Acteur 2': 'Actor 2', 'Taille': 'Height',
+  'Taille des acteurs': "Actors' heights",
+  "Chaque acteur est reconnu à sa taille : indiquez des tailles exactes (au moins 4 cm d'écart).": 'Each actor is recognised by their height: enter exact heights (at least 4 cm apart).',
+  '  tailles des deux acteurs non indiquées : ordre des acteurs au hasard, échelle des boules gardée': "  the two actors' heights aren't set: actor order is random, ball scale kept", '1 personne': '1 person', '2 personnes (bêta)': '2 people (beta)',
   'Capture à deux personnes (bêta) : les prochains traitements cherchent deux acteurs': 'Two-person capture (beta): next processing runs look for two actors',
   "Capture d'une seule personne": 'Single-person capture',
   '  capture à deux personnes (bêta) : recherche du 2e acteur…': '  two-person capture (beta): looking for the 2nd actor…',
@@ -243,6 +246,15 @@ exact: {
   'déjà en enregistrement': 'already recording',
 },
 patterns: [
+  ['  tailles mesurées : {0} cm et {1} cm', '  measured heights: {0} cm and {1} cm'],
+  ['  {0} ({1} cm) et {2} ({3} cm) reconnus à leur taille', '  {0} ({1} cm) and {2} ({3} cm) recognised by their height'],
+  ['  ATTENTION : {0} et {1} ont presque la même taille : impossible de savoir qui est qui (vérifiez les deux FBX).', '  WARNING: {0} and {1} are almost the same height: cannot tell who is who (check both FBX).'],
+  ['  ATTENTION : écart de {0} % entre les boules et les tailles saisies', '  WARNING: {0} % gap between the balls and the entered heights'],
+  ['  {0} : {1} cm (indiquée)', '  {0}: {1} cm (as entered)'],
+  ['  {0} : couverture corps {1} % -> {2}', '  {0}: body coverage {1} % -> {2}'],
+  ['{0} : {1} mis(e) à {2} cm', '{0}: {1} set to {2} cm'],
+  ['Prise traitée : {0} {1} cm, {2} {3} cm', 'Take processed: {0} {1} cm, {2} {3} cm'],
+  ['{0}_acteur2.fbx — {1} (bêta), à sa place dans la pièce', '{0}_acteur2.fbx — {1} (beta), in its place in the room'],
   ['{0}_acteur2.fbx — 2e acteur (bêta), à sa place dans la pièce', '{0}_acteur2.fbx — 2nd actor (beta), in its place in the room'],
   ['  2e acteur : images reconstruites {0}/{1}, erreur médiane {2} px', '  2nd actor: frames rebuilt {0}/{1}, median error {2} px'],
   ['  2e acteur : couverture corps {0} % -> {1}', '  2nd actor: body coverage {0} % -> {1}'],

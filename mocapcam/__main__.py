@@ -67,6 +67,7 @@ def main(argv=None):
     p = sub.add_parser("taille", help="met une prise traitée à la taille de l'acteur (cm), recrée le FBX")
     p.add_argument("capture", help="dossier de la prise (déjà traitée)")
     p.add_argument("cm", type=float, help="taille de l'acteur en cm, ex. 178")
+    p.add_argument("--acteur", type=int, choices=(1, 2), default=1, help="capture à deux : acteur 1 ou 2")
     p.add_argument("--studio", default=os.path.join(ROOT, "studio"))
     p.add_argument("--blender", help="chemin de blender.exe (sinon studio.json ou recherche automatique)")
 
@@ -108,7 +109,7 @@ def main(argv=None):
                 return 1
         elif a.cmd == "taille":
             pipeline.rescale_take(a.capture, a.cm, blender=a.blender,
-                                  studio_dir=a.studio if os.path.isdir(a.studio) else None)
+                                  studio_dir=a.studio if os.path.isdir(a.studio) else None, actor=a.acteur)
         elif a.cmd == "cadence":
             pipeline.set_export_fps(a.capture, a.fps, studio_dir=a.studio if os.path.isdir(a.studio) else None,
                                     blender=a.blender)

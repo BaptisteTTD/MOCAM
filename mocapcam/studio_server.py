@@ -36,7 +36,7 @@ from .paths import FROZEN, ROOT, say, self_command
 
 UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "studio_ui")
 # version du serveur : l'interface (index.html) vérifie qu'elle parle au serveur de la même version
-STUDIO_VERSION = "1.19.0-beta.1"
+STUDIO_VERSION = "1.19.0-beta.2"
 
 # horloge du PC en ms (monotone, calée sur l'heure système au démarrage)
 _EPOCH = time.time() * 1000 - time.monotonic() * 1000
@@ -332,6 +332,13 @@ class Studio:
     def cfg(self):
         return pipeline.load_studio(self.studio_dir)
 
+    def actors_meta(self):
+        """Acteurs prévus (nombre, noms, tailles), notés dans chaque nouvelle prise."""
+        cfg = self.cfg()
+        return dict(actors=int(cfg.get("actors") or 1), actor_height_cm=cfg.get("actor_height_cm"),
+                    actor_name=cfg.get("actor_name") or "", actor2_height_cm=cfg.get("actor2_height_cm"),
+                    actor2_name=cfg.get("actor2_name") or "")
+
     def save_cfg_value(self, key, value):
         path = os.path.join(self.studio_dir, "studio.json")
         with open(path, encoding="utf-8") as f:
@@ -385,12 +392,14 @@ class Studio:
                     pass
             height = meta.get("actor_height_cm")
             rp = os.path.join(p, "mocapcam", "rapport.json")
-            measured = None
+            measured = measured2 = None
             if os.path.exists(rp):
                 try:
                     with open(rp, encoding="utf-8") as f:
-                        h = json.load(f).get("actor_height_m")
+                        rj = json.load(f)
+                    h, h2 = rj.get("actor_height_m"), rj.get("actor2_height_m")
                     measured = round(h * 100) if h else None
+                    measured2 = round(h2 * 100) if h2 else None
                 except (OSError, ValueError):
                     pass
             # personnages animés : FBX et aperçu GLB écrits (le GLB arrive juste après le FBX)
@@ -402,6 +411,8 @@ class Studio:
                             fbx=os.path.exists(fbx_file), height_cm=height, measured_cm=measured,
                             characters=[c[len(d) + 1:-4] for c in chars],
                             actors=len(pipeline.take_actors(p)),
+                            height2_cm=meta.get("actor2_height_cm"), measured2_cm=measured2,
+                            names=[pipeline.actor_name(self.cfg(), meta, 1), pipeline.actor_name(self.cfg(), meta, 2)],
                             preview=os.path.exists(os.path.join(p, "mocapcam", f"{d}.mocap.json")),
                             created=meta.get("created"), duration=meta.get("duration_s"),
                             export_fps=int(meta.get("export_fps") or cfg_fps)))
@@ -460,6 +471,8 @@ class Studio:
             prefer60=self.prefer60, preview_fps=self.preview_fps,
             actor_height_cm=cfg.get("actor_height_cm"),
             actors=int(cfg.get("actors") or 1),
+            actor2_height_cm=cfg.get("actor2_height_cm"),
+            actor_name=cfg.get("actor_name") or "", actor2_name=cfg.get("actor2_name") or "",
             characters=pipeline.list_characters(self.studio_dir),
             character=pipeline.default_character(self.studio_dir, cfg),
             faces=self.faces_list(),
@@ -771,7 +784,7 @@ class Studio:
         os.makedirs(d, exist_ok=True)
         self.take = dict(name=name, state="starting", dir=d, cams=[c.id for c in cams], kind=kind,
                          created=time.strftime("%Y-%m-%d %H:%M:%S"), chirp_at_pc=None,
-                         actor_height_cm=self.cfg().get("actor_height_cm"))
+                         **self.actors_meta())
         for c in cams:
             c.take = dict(name=name, state="armed")
             await self.send(c, dict(t="arm", take=name))
@@ -913,7 +926,8 @@ class Studio:
     def write_take_json(self):
         tk = self.take
         meta = dict(take=tk["name"], created=tk["created"], chirp_at_pc=tk.get("chirp_at_pc"),
-                    actor_height_cm=tk.get("actor_height_cm"),
+                    **{k: tk.get(k) for k in ("actors", "actor_height_cm", "actor_name",
+                                              "actor2_height_cm", "actor2_name")},
                     chirps_at_pc=tk.get("chirps_at_pc", []),
                     chirp=sync.CHIRP, at_pc=tk.get("at_pc"),
                     duration_s=round((tk.get("stopped_at_pc", now_ms()) - tk.get("at_pc", now_ms())) / 1000, 1),
@@ -1049,7 +1063,7 @@ class Studio:
                     meta = {}
             if not meta:
                 meta = dict(take=take, created=created, standalone=True, sync="bip du téléphone",
-                            chirp=sync.CHIRP, actor_height_cm=self.cfg().get("actor_height_cm"),
+                            chirp=sync.CHIRP, **self.actors_meta(),
                             export_fps=int(self.cfg().get("output_fps") or 30), cameras={})
             meta["standalone"] = True
             cams = meta.setdefault("cameras", {})
@@ -1176,7 +1190,8 @@ class Studio:
         elif kind == "traiter":
             cmd = ["traiter", self.studio_dir, d]
         elif kind == "taille":
-            cmd = ["taille", d, str(job["args"][0]), "--studio", self.studio_dir]
+            cmd = ["taille", d, str(job["args"][0]), "--studio", self.studio_dir,
+                   "--acteur", str(job["args"][1] if len(job["args"]) > 1 else 1)]
         elif kind == "cadence":
             cmd = ["cadence", d, str(job["args"][0]), "--studio", self.studio_dir]
         else:
@@ -1595,6 +1610,20 @@ class Studio:
             await self.toast("Capture à deux personnes (bêta) : les prochains traitements cherchent deux acteurs"
                              if v == 2 else "Capture d'une seule personne", "ok")
             self.changed()
+        elif a == "actor2_height":
+            try:
+                v = m.get("cm")
+                v = None if v in (None, "") else round(float(v), 1)
+                if v is not None and not 50 <= v <= 260:
+                    raise ValueError
+                self.save_cfg_value("actor2_height_cm", v)
+            except (TypeError, ValueError):
+                await self.toast("Taille entre 50 et 260 cm", "error")
+            self.changed()
+        elif a == "actor_name":
+            key = "actor2_name" if str(m.get("n")) == "2" else "actor_name"
+            self.save_cfg_value(key, str(m.get("value") or "").strip()[:40])
+            self.changed()
         elif a == "actor_height":
             try:
                 v = m.get("cm")
@@ -1608,6 +1637,7 @@ class Studio:
         elif a == "take_height":
             take = safe_name(m.get("take"))
             d = os.path.join(self.captures_dir, take)
+            actor = 2 if str(m.get("actor")) == "2" else 1
             try:
                 v = round(float(m.get("cm")), 1)
                 if not 50 <= v <= 260:
@@ -1616,14 +1646,14 @@ class Studio:
                 await self.toast("Taille entre 50 et 260 cm", "error")
                 return
             if os.path.exists(os.path.join(d, "mocapcam", f"{take}.mocap.json")):
-                await self.enqueue("taille", take, [v], label=f"Mise à {v:g} cm")
+                await self.enqueue("taille", take, [v, actor], label=f"Mise à {v:g} cm")
             elif os.path.isdir(d):
                 mp = os.path.join(d, "take.json")
                 meta = {}
                 if os.path.exists(mp):
                     with open(mp, encoding="utf-8") as f:
                         meta = json.load(f)
-                meta["actor_height_cm"] = v
+                meta["actor2_height_cm" if actor == 2 else "actor_height_cm"] = v
                 with open(mp, "w", encoding="utf-8") as f:
                     json.dump(meta, f, indent=2, ensure_ascii=False)
                 await self.toast(f"{take} : taille {v:g} cm, utilisée au traitement", "ok")
