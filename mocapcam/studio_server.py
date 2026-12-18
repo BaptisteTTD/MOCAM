@@ -36,7 +36,7 @@ from .paths import FROZEN, ROOT, say, self_command
 
 UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "studio_ui")
 # version du serveur : l'interface (index.html) vérifie qu'elle parle au serveur de la même version
-STUDIO_VERSION = "1.18.1"
+STUDIO_VERSION = "1.19.0-beta.1"
 
 # horloge du PC en ms (monotone, calée sur l'heure système au démarrage)
 _EPOCH = time.time() * 1000 - time.monotonic() * 1000
@@ -395,11 +395,13 @@ class Studio:
                     pass
             # personnages animés : FBX et aperçu GLB écrits (le GLB arrive juste après le FBX)
             chars = [c for c in os.listdir(p) if c.startswith(d + "_") and c.endswith(".fbx")
+                     and not c.startswith(d + pipeline.ACTOR2)
                      and os.path.exists(pipeline.character_outputs(p, c[len(d) + 1:-4])[1])]
             out.append(dict(name=d, videos=vids, processed=os.path.exists(res),
                             result=res if os.path.exists(res) else None,
                             fbx=os.path.exists(fbx_file), height_cm=height, measured_cm=measured,
                             characters=[c[len(d) + 1:-4] for c in chars],
+                            actors=len(pipeline.take_actors(p)),
                             preview=os.path.exists(os.path.join(p, "mocapcam", f"{d}.mocap.json")),
                             created=meta.get("created"), duration=meta.get("duration_s"),
                             export_fps=int(meta.get("export_fps") or cfg_fps)))
@@ -457,6 +459,7 @@ class Studio:
             now=now_ms(), studio=self.studio_dir, captures=self.captures_dir,
             prefer60=self.prefer60, preview_fps=self.preview_fps,
             actor_height_cm=cfg.get("actor_height_cm"),
+            actors=int(cfg.get("actors") or 1),
             characters=pipeline.list_characters(self.studio_dir),
             character=pipeline.default_character(self.studio_dir, cfg),
             faces=self.faces_list(),
@@ -1277,7 +1280,8 @@ class Studio:
     async def handle_take_glb(self, request):
         take = safe_name(request.match_info["take"])
         cid = safe_name(request.rel_url.query.get("c", "")).lower()
-        p = pipeline.character_outputs(os.path.join(self.captures_dir, take), cid)[1]
+        suffix = pipeline.ACTOR2 if request.rel_url.query.get("a") == "2" else ""
+        p = pipeline.character_outputs(os.path.join(self.captures_dir, take), cid, suffix)[1]
         if not os.path.exists(p):
             raise web.HTTPNotFound()
         return web.FileResponse(p, headers={"Cache-Control": "no-store"})
@@ -1585,6 +1589,12 @@ class Studio:
         elif a == "open_characters":
             os.makedirs(pipeline.characters_dir(self.studio_dir), exist_ok=True)
             self.open_folder(path=pipeline.characters_dir(self.studio_dir))
+        elif a == "actors":
+            v = 2 if str(m.get("value")) == "2" else 1
+            self.save_cfg_value("actors", v)
+            await self.toast("Capture à deux personnes (bêta) : les prochains traitements cherchent deux acteurs"
+                             if v == 2 else "Capture d'une seule personne", "ok")
+            self.changed()
         elif a == "actor_height":
             try:
                 v = m.get("cm")

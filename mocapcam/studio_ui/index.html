@@ -347,6 +347,12 @@ function setLang(l) { try { localStorage.setItem('mocam-lang', l); } catch (e) {
         <label class="field"><span>Nom de la prise</span><input class="input" id="takeName" autocomplete="off"></label>
         <label class="field"><span>Taille de l'acteur</span><span class="unit" data-unit="cm"><input class="input" id="actorH" type="number" min="50" max="260" step="1" placeholder="178"></span></label>
       </div>
+      <label class="field"><span>Personnes filmées</span>
+        <select class="input" id="actorsSel">
+          <option value="1">1 personne</option>
+          <option value="2">2 personnes (bêta)</option>
+        </select>
+      </label>
       <div class="timecode" id="timer">00:00.0</div>
       <div id="recArea"></div>
       <div id="uploads"></div>
@@ -505,7 +511,7 @@ function setLang(l) { try { localStorage.setItem('mocam-lang', l); } catch (e) {
 <script>
 let ws, S = null, serverDelta = 0, takeTyped = false, selTake = null, logText = '';
 const autoAnimated = new Set();   // prises où le personnage par défaut a été lancé automatiquement
-const UI_VERSION = '1.18.1';   // doit correspondre à STUDIO_VERSION (studio_server.py)
+const UI_VERSION = '1.19.0-beta.1';   // doit correspondre à STUDIO_VERSION (studio_server.py)
 function newerVersion(a, b) {
   const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
   for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
@@ -597,6 +603,7 @@ $('takeName').addEventListener('input', () => takeTyped = true);
 let hTimer;
 $('actorH').addEventListener('input', () => { clearTimeout(hTimer); hTimer = setTimeout(saveHeight, 700); });
 $('actorH').addEventListener('change', saveHeight);
+$('actorsSel').onchange = (e) => send({ a: 'actors', value: +e.target.value });
 function saveHeight() {
   const v = $('actorH').value.trim();
   if (v === '' || (+v >= 50 && +v <= 260)) send({ a: 'actor_height', cm: v === '' ? null : +v });
@@ -733,6 +740,7 @@ function renderShoot() {
   else if (!takeTyped || !$('takeName').value) $('takeName').value = S.next_take;
   $('takeName').disabled = recording || st === 'stopping';
   if (document.activeElement !== $('actorH')) $('actorH').value = S.actor_height_cm ?? '';
+  if (document.activeElement !== $('actorsSel')) $('actorsSel').value = String(S.actors || 1);
   $('recArea').innerHTML = recording
     ? `<button class="recbtn stop" onclick="send({a:'stop'})">Arrêter</button>`
     : `<button class="recbtn" ${cams.length && st !== 'stopping' ? '' : 'disabled'} onclick="record()">${st === 'stopping' ? 'Envoi des vidéos…' : 'Enregistrer'}</button>`;
@@ -901,7 +909,7 @@ function renderTakeDetail(force) {
         <div class="panel">
           <div class="side-h">Fichiers</div>
           <div class="files">
-            ${t.fbx ? `<div class="file"><span class="ext">FBX</span><span>${esc(t.name)}.fbx — squelette seul (rig Mixamo, sans maillage)</span></div>` : '<div class="hint">Le FBX (rig Mixamo animé) est créé à la fin du traitement.</div>'}
+            ${t.fbx ? `<div class="file"><span class="ext">FBX</span><span>${esc(t.name)}.fbx — squelette seul (rig Mixamo, sans maillage)</span></div>` + ((t.actors || 1) > 1 ? `<div class="file"><span class="ext">FBX</span><span>${esc(t.name)}_acteur2.fbx — 2e acteur (bêta), à sa place dans la pièce</span></div>` : '') : '<div class="hint">Le FBX (rig Mixamo animé) est créé à la fin du traitement.</div>'}
             ${animated.map(c => `<div class="file"><span class="ext">FBX</span><span>${esc(t.name)}_${esc(c.id)}.fbx — ${esc(c.name)} animé</span></div>`).join('')}
           </div>
           <div class="row">
@@ -927,7 +935,7 @@ function renderTakeDetail(force) {
   const nv = $('vidBox');
   if (oldVids && nv && oldVids.dataset.take === nv.dataset.take && oldVids.dataset.vids === nv.dataset.vids && oldVids.dataset.loaded) { oldVids.hidden = nv.hidden; nv.replaceWith(oldVids); }
   else if (nv && !nv.hidden) loadTakeVideos(nv);
-  window.mcViewer.show(t.preview && viewerSel.id ? viewerSel : null);
+  window.mcViewer.show(t.preview && viewerSel.id ? { ...viewerSel, actors: t.actors || 1 } : null);
 }
 function applyTakeHeight(take) {
   const v = +$('takeH').value;
@@ -1330,7 +1338,7 @@ function frame(center, size) {
 function clearContent() {
   if (!V.scene) return;
   for (const o of [...V.scene.children]) if (o.userData.content) V.scene.remove(o);
-  V.mixer = null; V.clip = null; V.sk = null;
+  V.mixer = null; V.mixer2 = null; V.clip = null; V.sk = null;
 }
 function loop(now = 0) {
   V.raf = requestAnimationFrame(loop);
@@ -1346,6 +1354,7 @@ function loop(now = 0) {
 }
 function applyTime() {
   if (V.mixer) V.mixer.setTime(V.t);
+  if (V.mixer2) V.mixer2.setTime(V.t);
   if (V.sk) {
     const S = V.sk, f = Math.min(S.frames.length - 1, Math.floor(V.t * S.fps));
     const fr = S.frames[f], pos = S.line.geometry.attributes.position.array;
@@ -1368,21 +1377,32 @@ function applyTime() {
     S.dots.instanceMatrix.needsUpdate = true;
   }
 }
-async function showGlb(url, animated, key) {
+async function showGlb(url, animated, key, url2) {
   const g = await new GLTFLoader().loadAsync(url);
+  let g2 = null;          // 2e acteur (capture à deux personnes, bêta)
+  if (url2) { try { g2 = await new GLTFLoader().loadAsync(url2); } catch (e) { g2 = null; } }
   if (key && V.key !== key) return;
   clearContent();
-  g.scene.userData.content = true;
-  g.scene.traverse(o => { if (o.isMesh) { o.frustumCulled = false; } });
-  V.scene.add(g.scene);
+  for (const x of [g, g2]) {
+    if (!x) continue;
+    x.scene.userData.content = true;
+    x.scene.traverse(o => { if (o.isMesh) { o.frustumCulled = false; } });
+    V.scene.add(x.scene);
+  }
   if (animated && g.animations.length) {
     V.mixer = new THREE.AnimationMixer(g.scene);
     V.clip = g.animations[0];
     V.mixer.clipAction(V.clip).play();
     V.dur = V.clip.duration; V.t = 0;
+    if (g2 && g2.animations.length) {
+      V.mixer2 = new THREE.AnimationMixer(g2.scene);
+      V.mixer2.clipAction(g2.animations[0]).play();
+      V.dur = Math.max(V.dur, g2.animations[0].duration);
+    }
   } else { V.dur = 0; }
   applyTime();
   const bb = new THREE.Box3().setFromObject(g.scene);
+  if (g2) bb.union(new THREE.Box3().setFromObject(g2.scene));
   frame(bb.getCenter(new THREE.Vector3()), Math.max(1.2, bb.getSize(new THREE.Vector3()).length() * 0.7));
 }
 
@@ -1390,14 +1410,15 @@ window.mcViewer = {
   async show(sel) {
     const box = document.getElementById('viewerBox');
     if (!sel || !box) return;
-    const key = `${sel.take}|${sel.id}`;
+    const key = `${sel.take}|${sel.id}|${sel.actors || 1}`;
     const fresh = V.box !== box;
     setup(box);
     if (!fresh && key === V.key) return;
     V.key = key;
     const empty = document.getElementById('viewerEmpty');
     try {
-      await showGlb(`/take/${encodeURIComponent(sel.take)}/apercu.glb?c=${encodeURIComponent(sel.id)}&t=${Date.now()}`, true, key);
+      const base = `/take/${encodeURIComponent(sel.take)}/apercu.glb?c=${encodeURIComponent(sel.id)}&t=${Date.now()}`;
+      await showGlb(base, true, key, (sel.actors || 1) > 1 ? base + '&a=2' : null);
       if (V.key !== key) return;
       if (empty) empty.remove();
     } catch (e) { if (empty) empty.textContent = 'Aperçu indisponible : ' + e.message; }

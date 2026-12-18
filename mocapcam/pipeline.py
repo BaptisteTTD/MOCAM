@@ -31,6 +31,8 @@ DEFAULT_STUDIO = {
     "volume": {"margin": 0.5, "height": 2.3},
     # taille de l'acteur (cm) : le squelette exporté est mis à cette taille (vide = échelle des boules)
     "actor_height_cm": None,
+    # personnes capturées en même temps (1, ou 2 en bêta) : la 2e donne <prise>_acteur2.fbx
+    "actors": 1,
     "character": "",        # personnage animé après chaque traitement (studio/personnages/<id>) ; vide : MOCAM Bot
     "blender": "",          # chemin de blender.exe pour l'export FBX (vide = recherche automatique)
     "fbx": True,            # créer <prise>.fbx (squelette Mixamo animé) après le traitement
@@ -605,15 +607,40 @@ def install_bundled_characters(studio_dir, blender=None, log=print, bundled_dir=
     return done
 
 
-def character_outputs(take_dir, cid):
+ACTOR2 = "_acteur2"     # suffixe des fichiers du 2e acteur (capture à deux personnes, bêta)
+
+
+def take_actors(take_dir):
+    """Suffixes des acteurs d'une prise traitée : [""] ou ["", "_acteur2"]."""
     name = os.path.basename(os.path.normpath(take_dir))
+    two = os.path.exists(os.path.join(take_dir, "mocapcam", f"{name}{ACTOR2}.mocap.json"))
+    return ["", ACTOR2] if two else [""]
+
+
+def root_mode_for(take_dir):
+    """À deux acteurs, chacun garde sa place dans la pièce (ABSOLUTE) ; seul, l'acteur part de
+    l'origine de la scène (RELATIVE)."""
+    return "ABSOLUTE" if len(take_actors(take_dir)) > 1 else "RELATIVE"
+
+
+def character_outputs(take_dir, cid, suffix=""):
+    name = os.path.basename(os.path.normpath(take_dir)) + suffix
     return (os.path.join(take_dir, f"{name}_{cid}.fbx"),
             os.path.join(take_dir, "mocapcam", f"{name}_{cid}.glb"))
 
 
 def animate_character(take_dir, studio_dir, cid, log=print, blender=None):
-    """Anime un personnage riggé avec la prise : <prise>_<personnage>.fbx dans la prise."""
-    name = os.path.basename(os.path.normpath(take_dir))
+    """Anime un personnage riggé avec la prise : <prise>_<personnage>.fbx dans la prise
+    (et <prise>_acteur2_<personnage>.fbx pour le 2e acteur d'une capture à deux)."""
+    out = None
+    for suffix in take_actors(take_dir):
+        r = _animate_character_one(take_dir, studio_dir, cid, suffix, log, blender)
+        out = out or r
+    return out
+
+
+def _animate_character_one(take_dir, studio_dir, cid, suffix, log, blender):
+    name = os.path.basename(os.path.normpath(take_dir)) + suffix
     anim = os.path.join(take_dir, f"{name}.fbx")
     if not os.path.exists(anim):
         raise FileNotFoundError("FBX de la prise absent : traitez-la d'abord")
@@ -621,12 +648,12 @@ def animate_character(take_dir, studio_dir, cid, log=print, blender=None):
     if ch is None:
         raise FileNotFoundError(f"personnage inconnu : {cid}")
     src = os.path.join(characters_dir(studio_dir), cid, ch["file"])
-    out, glb = character_outputs(take_dir, cid)
+    out, glb = character_outputs(take_dir, cid, suffix)
     os.makedirs(os.path.dirname(glb), exist_ok=True)
     if blender is None:
         blender = load_studio(studio_dir).get("blender") or None
     log(f"Animation de « {ch.get('name', cid)} » avec {name}…")
-    rep = fbx.retarget(anim, src, out, glb, blender=blender, log=log)
+    rep = fbx.retarget(anim, src, out, glb, root_mode=root_mode_for(take_dir), blender=blender, log=log)
     if not rep:
         raise RuntimeError("le personnage n'a pas pu être animé (voir le journal)")
     return out
@@ -650,10 +677,19 @@ def take_export_fps(take_dir, cfg=None):
     return int(v)
 
 
-def export_skeleton_fbx(take_dir, mocap_json, export_fps=None, blender=None, log=print):
+def export_skeleton_fbx(take_dir, mocap_json, export_fps=None, blender=None, log=print, suffix=None):
     """FBX du squelette seul (<prise>.fbx) à la cadence voulue. La capture (.mocap.json) garde sa
-    cadence d'origine : elle est rééchantillonnée dans un fichier à part pour l'export."""
-    name = os.path.basename(os.path.normpath(take_dir))
+    cadence d'origine : elle est rééchantillonnée dans un fichier à part pour l'export.
+    Capture à deux acteurs : appelée pour chacun (suffix "" puis "_acteur2")."""
+    if suffix is None:
+        out = None
+        name0 = os.path.basename(os.path.normpath(take_dir))
+        for sfx in take_actors(take_dir):
+            src = mocap_json if not sfx else os.path.join(take_dir, "mocapcam", f"{name0}{sfx}.mocap.json")
+            r = export_skeleton_fbx(take_dir, src, export_fps, blender, log, suffix=sfx)
+            out = out or r
+        return out
+    name = os.path.basename(os.path.normpath(take_dir)) + suffix
     src = mocap_json
     if export_fps:
         with open(mocap_json, encoding="utf-8") as f:
@@ -670,7 +706,8 @@ def export_skeleton_fbx(take_dir, mocap_json, export_fps=None, blender=None, log
             with open(src, "w", encoding="utf-8") as f:
                 json.dump(data, f, separators=(",", ":"), default=_jsonable)
         log(f"  FBX exporté à {int(export_fps)} images/s")
-    return fbx.export(src, os.path.join(take_dir, f"{name}.fbx"), blender=blender, log=log)
+    return fbx.export(src, os.path.join(take_dir, f"{name}.fbx"), blender=blender,
+                      root_mode=root_mode_for(take_dir), log=log)
 
 
 def set_export_fps(take_dir, fps, studio_dir=None, blender=None, log=print):
@@ -732,6 +769,16 @@ def rescale_take(take_dir, height_cm, blender=None, log=print, studio_dir=None):
     st["actor_height_m"] = rig_height(X)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, separators=(",", ":"), default=_jsonable)
+    p2 = os.path.join(take_dir, "mocapcam", f"{name}{ACTOR2}.mocap.json")
+    if os.path.exists(p2):           # 2e acteur : même échelle de la scène
+        with open(p2, encoding="utf-8") as f:
+            d2 = json.load(f)
+        X2 = _load_positions(d2) * s
+        d2["positions"] = [[None if not np.isfinite(q).all() else [round(float(v), 4) for v in q]
+                            for q in frame] for frame in X2]
+        d2["cameras"], d2["volume"] = data["cameras"], data["volume"]
+        with open(p2, "w", encoding="utf-8") as f:
+            json.dump(d2, f, separators=(",", ":"), default=_jsonable)
     meta_path = os.path.join(take_dir, "take.json")
     meta = {}
     if os.path.exists(meta_path):
@@ -806,6 +853,7 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
         poses.append(pose2d.run_video(p, os.path.join(work, f"pose2d_{n}_{cam_fps[n]}.npz"),
                                       force=force, log=log, **cfg["pose"]))
 
+    poses, _ = triangulate.track_people(poses, [cam_fps[n] for n in norm])
     poses, crossed, spikes = triangulate.clean_detections(poses, [cam_fps[n] for n in norm])
     if crossed or spikes:
         log(f"  erreurs isolées du détecteur : {crossed} point(s) gauche/droite inversés remis en place, "
@@ -841,11 +889,31 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
     log(f"  images reconstruites : {stats['frames_ok']}/{stats['frames']}, "
         f"erreur médiane {stats['median_reproj_px'] or float('nan'):.1f} px, "
         f"inversions gauche/droite corrigées : {stats['lr_swaps_fixed']}")
+    n_actors = int((meta or {}).get("actors") or cfg.get("actors") or 1)
+    second = None                    # (X, stats, choices, poses) du 2e acteur
+    if n_actors >= 2:
+        log("  capture à deux personnes (bêta) : recherche du 2e acteur…")
+        poses2, removed = triangulate.mask_actor(poses, choices, X, cams)
+        X2, st2, ch2 = triangulate.reconstruct(cams, poses2, delays, fps, vol,
+                                               cfg["reconstruction"], log, return_choices=True)
+        log(f"  2e acteur : images reconstruites {st2['frames_ok']}/{st2['frames']}, "
+            f"erreur médiane {st2['median_reproj_px'] or float('nan'):.1f} px")
+        if st2["frames_ok"] >= max(10, 0.1 * stats["frames_ok"]):
+            second = (X2, st2, ch2, poses2)
+        else:
+            log("  ATTENTION : 2e acteur introuvable (vu par moins de deux caméras) : une seule personne exportée.")
 
     log("6/6 Nettoyage, affinage global du mouvement (quelques minutes), export FBX…")
     X = triangulate.postprocess(X, fps, cfg["filtering"])
     T0 = X.shape[0]
-    X, first = triangulate.trim_take(X, fps)
+    Xt, first = triangulate.trim_take(X, fps)
+    last = first + Xt.shape[0]
+    if second is not None:           # mêmes images pour les deux acteurs : animations calées
+        X2 = triangulate.postprocess(second[0], fps, cfg["filtering"])
+        X2t, f2 = triangulate.trim_take(X2, fps)
+        first, last = min(first, f2), max(last, f2 + X2t.shape[0])
+        X2 = X2[first:last]
+    X = X[first:last]
     stats["first_frame"] = int(first)
     if X.shape[0] < T0:
         log(f"  début/fin sans acteur coupés : {first / fps:.1f} s au début, "
@@ -854,6 +922,11 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
     if rcfg.get("enabled", True):
         X, stats["global_refine"] = motion_opt.optimize(X, cams, poses, choices, fps, rcfg, log,
                                                         frames=np.arange(first, first + X.shape[0]))
+        if second is not None:
+            log("  2e acteur :")
+            X2, _ = motion_opt.optimize(X2, cams, second[3], second[2], fps, rcfg, log,
+                                        frames=np.arange(first, first + X2.shape[0]))
+    nj = X.shape[1]
     ok = np.isfinite(X[..., 0])
     stats["coverage_body"] = float(ok[:, :23].mean())
     stats["coverage_hands"] = float(ok[:, 91:].mean())
@@ -864,6 +937,14 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
     h = rig_height(X)
     target = target_height_m(cfg, meta)
     stats["actor_height_raw_m"] = h
+    if second is not None:
+        # deux acteurs : l'échelle des boules au sol est gardée (une seule taille saisie,
+        # on ne sait pas à quel acteur elle correspond)
+        h2 = rig_height(X2)
+        log(f"  tailles mesurées : acteur 1 {h * 100:.0f} cm, acteur 2 "
+            + (f"{h2 * 100:.0f} cm" if h2 else "?") if h else "  tailles : squelette incomplet")
+        target = None
+        X = np.concatenate([X, X2], axis=1)       # transformés ensemble (même scène)
     if h is not None and target is not None:
         s = target / h
         X, cams, vol = scale_world(X, cams, vol, s)
@@ -878,11 +959,11 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
     stats["actor_height_m"] = h
     stats["start_time_s"] = round(first / fps, 4)
     if cfg.get("face_front", True):
-        ang = facing_angle(X, fps)
+        ang = facing_angle(X[:, :nj], fps)
         if ang is not None:
             turn = (-90.0 - ang + 180.0) % 360.0 - 180.0
             if abs(turn) > 1.0:
-                hips = (X[:, 11] + X[:, 12]) / 2
+                hips = (X[:, 11] + X[:, 12]) / 2      # acteur 1
                 okh = np.isfinite(hips).all(1)
                 pivot = hips[okh][0, :2] if okh.any() else np.zeros(2)
                 X, cams, vol, mk_rot = rotate_world(X, cams, vol, cfg["markers"], turn, pivot)
@@ -892,6 +973,21 @@ def process_take(studio_dir, take_dir, force=False, manual_delays=None, only_cal
     stats["capture_fps"] = fps       # la capture garde sa cadence ; le FBX est rééchantillonné
     name = os.path.basename(os.path.normpath(take_dir))
     # points 3D bruts : données de travail (dans mocapcam/), d'où est tiré le FBX
+    p2 = os.path.join(work, f"{name}{ACTOR2}.mocap.json")
+    if second is not None:
+        X, X2 = X[:, :nj], X[:, nj:]
+        stats["actors"] = 2
+        st2 = dict(stats, actor=2, coverage_body=float(np.isfinite(X2[..., 0])[:, :23].mean()),
+                   coverage_hands=float(np.isfinite(X2[..., 0])[:, 91:].mean()), actor_height_m=rig_height(X2),
+                   reconstruction=second[1])
+        export_motion(p2, X2, fps, cams, cfg, vol, st2)
+        log(f"  2e acteur : couverture corps {st2['coverage_body'] * 100:.0f} % -> {name}{ACTOR2}.fbx")
+    else:
+        import glob                  # restes d'un traitement à deux acteurs
+        for f in [p2] + glob.glob(os.path.join(glob.escape(take_dir), f"{glob.escape(name)}{ACTOR2}*.fbx")) \
+                + glob.glob(os.path.join(glob.escape(work), f"{glob.escape(name)}{ACTOR2}_*.glb")):
+            if os.path.exists(f):
+                os.remove(f)
     out = export_motion(os.path.join(work, f"{name}.mocap.json"), X, fps, cams, cfg, vol, stats)
     old = os.path.join(take_dir, f"{name}.mocap.json")      # ancien emplacement
     if os.path.exists(old):

@@ -7,6 +7,13 @@ window.MOCAM_I18N = {
 exact: {
   // ------------------------------------------------------------ mode autonome : import des vidéos
   'Importer des vidéos…': 'Import videos…',
+  // ------------------------------------------------------------ capture à deux personnes (bêta)
+  'Personnes filmées': 'People filmed', '1 personne': '1 person', '2 personnes (bêta)': '2 people (beta)',
+  'Capture à deux personnes (bêta) : les prochains traitements cherchent deux acteurs': 'Two-person capture (beta): next processing runs look for two actors',
+  "Capture d'une seule personne": 'Single-person capture',
+  '  capture à deux personnes (bêta) : recherche du 2e acteur…': '  two-person capture (beta): looking for the 2nd actor…',
+  '  ATTENTION : 2e acteur introuvable (vu par moins de deux caméras) : une seule personne exportée.': '  WARNING: 2nd actor not found (seen by fewer than two cameras): only one person exported.',
+  '  2e acteur :': '  2nd actor:', '  tailles : squelette incomplet': '  heights: incomplete skeleton',
   "  téléphones jumelés : départs notés sur l'horloge du téléphone maître": "  paired phones: start times taken on the lead phone's clock",
   'Vidéos filmées en mode autonome : sélectionnez-les toutes, avec leurs fichiers .json. Celles filmées en même temps forment une prise.':
     'Videos shot in standalone mode: select them all, with their .json files. Those shot at the same time make one take.',
@@ -236,6 +243,10 @@ exact: {
   'déjà en enregistrement': 'already recording',
 },
 patterns: [
+  ['{0}_acteur2.fbx — 2e acteur (bêta), à sa place dans la pièce', '{0}_acteur2.fbx — 2nd actor (beta), in its place in the room'],
+  ['  2e acteur : images reconstruites {0}/{1}, erreur médiane {2} px', '  2nd actor: frames rebuilt {0}/{1}, median error {2} px'],
+  ['  2e acteur : couverture corps {0} % -> {1}', '  2nd actor: body coverage {0} % -> {1}'],
+  ['  tailles mesurées : acteur 1 {0} cm, acteur 2 {1}', '  measured heights: actor 1 {0} cm, actor 2 {1}'],
   // ------------------------------------------------------------ mode autonome
   ['Envoi {0}/{1} : {2}…', 'Sending {0}/{1}: {2}…'],
   ['{0} : envoi impossible ({1})', "{0}: couldn't send ({1})"],

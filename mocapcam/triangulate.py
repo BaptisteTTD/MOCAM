@@ -690,3 +690,93 @@ def resample_pose(pose, fps_src, fps_dst, delay, T_dst, match_px=150.0):
             out_kp[i, p] = np.where(both[:, None], (1 - wi) * ka + wi * kb, near_k)
             out_sc[i, p] = np.where(both, np.minimum(sa, sb), near_s * (np.abs(wi - 0.5) > 0.25))
     return dict(kp=out_kp, sc=out_sc, width=pose.get("width"), height=pose.get("height"))
+
+
+# ----------------------------------------------------------------------------- plusieurs acteurs
+
+def mask_actor(poses, choices, X, cams, near_frac=0.05):
+    """Retire des détections 2D la personne déjà reconstruite (X), pour chercher la suivante :
+    la détection choisie dans chaque vue, et dans les vues où elle n'a pas servi, celle qui
+    tombe sur sa reprojection (à near_frac de la taille de l'image près).
+    poses : sur la base de temps commune (images de X). Renvoie (poses, détections retirées)."""
+    out = [dict(p, kp=p["kp"].copy(), sc=p["sc"].copy()) for p in poses]
+    n = 0
+    for i, (sel, _) in choices.items():
+        for v, c in enumerate(sel):
+            if c is None:
+                continue
+            j, p = c
+            if 0 <= j < out[v]["sc"].shape[0]:
+                out[v]["sc"][j, p] = 0.0
+                out[v]["kp"][j, p] = np.nan
+                n += 1
+    core = np.asarray(CORE_IDX)
+    Xc = np.asarray(X, float)[:, core]                       # (T, nc, 3)
+    T = Xc.shape[0]
+    flat = Xc.reshape(-1, 3)
+    ok = np.isfinite(flat).all(1)
+    for v, c in enumerate(cams):
+        kp, sc = out[v]["kp"], out[v]["sc"]
+        Tv = min(T, kp.shape[0])
+        if not ok.any() or Tv == 0:
+            continue
+        proj = np.full((flat.shape[0], 2), np.nan)
+        rvec, _ = cv2.Rodrigues(np.asarray(c["R"], float))
+        pts, _ = cv2.projectPoints(flat[ok].reshape(-1, 1, 3), rvec, np.asarray(c["t"], float).reshape(3, 1),
+                                   np.asarray(c["K"], float), np.asarray(c["dist"], float).ravel())
+        proj[ok] = pts.reshape(-1, 2)
+        proj = proj.reshape(T, len(core), 2)[:Tv]
+        size = float(max(c.get("width") or 1920, c.get("height") or 1080))
+        d = np.linalg.norm(kp[:Tv][:, :, core] - proj[:, None], axis=-1)     # (T, P, nc)
+        d = np.where(sc[:Tv][:, :, core] > 0.3, d, np.nan)
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            md = np.nanmedian(d, axis=-1)                                   # (T, P)
+            cnt = np.isfinite(d).sum(-1)
+        hit = (md < near_frac * size) & (cnt >= 4)
+        if hit.any():
+            n += int(hit.sum())
+            sc[:Tv][hit] = 0.0
+            kp[:Tv][hit] = np.nan
+    return out, n
+
+
+def track_people(poses, fps, gate_frac=0.25, forget_s=1.0):
+    """Le détecteur range les personnes d'une image dans un ordre quelconque. On les remet dans
+    des « pistes » stables (la même personne garde la même place d'une image à l'autre), pour que
+    les filtres image par image (clean_detections) suivent bien une seule personne."""
+    from scipy.optimize import linear_sum_assignment
+    out, moved = [], 0
+    for p, rate in zip(poses, fps):
+        kp, sc = np.asarray(p["kp"]), np.asarray(p["sc"])
+        T, P = kp.shape[:2]
+        if P < 2:
+            out.append(p)
+            continue
+        size = float(max(p.get("width") or 1920, p.get("height") or 1080))
+        forget = max(1, int(forget_s * rate))
+        nk, ns = np.full_like(kp, np.nan), np.zeros_like(sc)
+        last = [None] * P            # (centre, image) de chaque piste
+        for t in range(T):
+            dets = [q for q in range(P) if np.nanmax(sc[t, q]) > 0]
+            if not dets:
+                continue
+            cents = [_centroid(kp[t, q], sc[t, q]) for q in dets]
+            C = np.full((P, len(dets)), 1e5)
+            for s in range(P):
+                if last[s] is None or t - last[s][1] > forget:
+                    continue
+                for j, c in enumerate(cents):
+                    if c is None:
+                        continue
+                    d = float(np.linalg.norm(c - last[s][0]))
+                    C[s, j] = d if d < gate_frac * size else 1e6
+            rows, cols = linear_sum_assignment(C)
+            for s, j in zip(rows, cols):
+                q = dets[j]
+                nk[t, s], ns[t, s] = kp[t, q], sc[t, q]
+                moved += int(s != q)
+                if cents[j] is not None:
+                    last[s] = (cents[j], t)
+        out.append(dict(p, kp=nk, sc=ns))
+    return out, moved

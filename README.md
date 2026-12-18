@@ -284,6 +284,18 @@ chemin : **Partager** chaque vidéo vers le PC (sur iPhone, elles sont aussi dan
 dossier MOCAM), puis dans le Studio **Prises › Importer des vidéos…** en sélectionnant les vidéos
 et leurs fichiers `.json`.
 
+### Deux personnes en même temps (bêta)
+
+Dans **Tournage**, choisissez **Personnes filmées : 2 personnes (bêta)** avant de traiter. Le Studio
+reconstruit le premier acteur, retire ses détections, puis cherche le second. La prise donne deux
+FBX : `<prise>.fbx` et `<prise>_acteur2.fbx`, chacun à sa place dans la pièce (les deux animations
+démarrent à la même image ; importez-les ensemble dans Blender). Le personnage par défaut est animé
+pour les deux, et l'aperçu 3D les montre côte à côte.
+
+Limites de la bêta : l'ordre des acteurs (1 ou 2) n'est pas choisi ; la taille saisie n'est pas
+appliquée (l'échelle vient des boules) ; quand les acteurs se cachent l'un l'autre pour une caméra,
+quelques images peuvent être fausses. Trois caméras ou plus aident beaucoup.
+
 ---
 
 ## 5. Capture du visage

@@ -7,7 +7,8 @@ name: MOCAM Studio Windows
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    # beta/… : version de test, publiée comme « pré-version » (pas proposée comme la dernière)
+    branches: [main, "beta/**"]
     paths:
       - "mocapcam/**"
       - "packaging/**"
@@ -30,8 +31,8 @@ jobs:
       - name: Même version pour le serveur et l'interface
         shell: bash
         run: |
-          srv=$(grep -oP 'STUDIO_VERSION = "\K[0-9.]+' mocapcam/studio_server.py)
-          ui=$(grep -oP "const UI_VERSION = '\K[0-9.]+" mocapcam/studio_ui/index.html)
+          srv=$(grep -oP 'STUDIO_VERSION = "\K[0-9A-Za-z.-]+' mocapcam/studio_server.py)
+          ui=$(grep -oP "const UI_VERSION = '\K[0-9A-Za-z.-]+" mocapcam/studio_ui/index.html)
           echo "serveur $srv, interface $ui"
           [ "$srv" = "$ui" ] || { echo "::error::UI_VERSION ($ui) différente de STUDIO_VERSION ($srv)"; exit 1; }
       - name: Dépendances
@@ -70,7 +71,7 @@ jobs:
       - name: Archive
         shell: pwsh
         run: |
-          $ver = (Select-String -Path mocapcam/studio_server.py -Pattern 'STUDIO_VERSION = "([0-9.]+)"').Matches[0].Groups[1].Value
+          $ver = (Select-String -Path mocapcam/studio_server.py -Pattern 'STUDIO_VERSION = "([0-9A-Za-z.-]+)"').Matches[0].Groups[1].Value
           "STUDIO_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
           7z a -tzip -mx=7 MOCAM-Studio-Windows.zip "./dist/MOCAM Studio" | Out-Null
           Get-Item MOCAM-Studio-Windows.zip | Select-Object Name, Length
@@ -80,19 +81,25 @@ jobs:
           path: MOCAM-Studio-Windows.zip
           compression-level: 0
       - name: Publication (Releases)
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/beta/')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="studio-v${STUDIO_VERSION}"
+          extra=()
+          notes="Décompressez, puis lancez MOCAM Studio.exe (rien d'autre à installer). Voir LISEZMOI.txt."
+          if [[ "$GITHUB_REF" == refs/heads/beta/* ]]; then
+            extra=(--prerelease)
+            notes="VERSION DE TEST (non officielle) : ${GITHUB_REF#refs/heads/beta/}. Gardez la version officielle à côté. ${notes}"
+          fi
           # GitHub répond parfois « HTTP 500 » : jusqu'à 4 essais
           for essai in 1 2 3 4; do
             if gh release view "$tag" > /dev/null 2>&1; then
               gh release upload "$tag" MOCAM-Studio-Windows.zip --clobber && exit 0
             else
               gh release create "$tag" MOCAM-Studio-Windows.zip --title "MOCAM Studio ${STUDIO_VERSION} (Windows)" \
-                --notes "Décompressez, puis lancez MOCAM Studio.exe (rien d'autre à installer). Voir LISEZMOI.txt." && exit 0
+                "${extra[@]}" --notes "$notes" && exit 0
             fi
             echo "échec de la publication (essai $essai), nouvel essai dans 30 s"; sleep 30
           done
